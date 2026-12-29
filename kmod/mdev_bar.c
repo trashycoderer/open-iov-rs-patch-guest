@@ -572,8 +572,18 @@ static void mdev_dump_active_chans(struct vgpu_rs_mdev *m)
 	mutex_lock(&m->chan_lock);
 	for (ci = 0; ci < m->chan_hi_water; ci++) {
 		const struct vgpu_guest_chan *c = &m->chans[ci];
+		const u8 *hw;
+
 		if (!c->active)
 			continue;
+		hw = c->shadow ? (const u8 *)c->shadow->hw_inst_cpu : NULL;
+		pr_info("vgpu_rs[vm%u]: CHAN[%u] pdb=%08x:%08x valid=%d unset=%d gsp_pdb=%08x:%08x qfail=%d locked=%d lc=%u inst=0x%llx\n",
+			m->vm_id, ci, get_unaligned_le32(c->guest_pdb + 4),
+			get_unaligned_le32(c->guest_pdb), c->guest_pdb_valid, c->pdb_unset,
+			hw ? get_unaligned_le32(hw + 0x204u) : 0u,
+			hw ? get_unaligned_le32(hw + 0x200u) : 0u,
+			c->token_query_failed, c->runlist_locked,
+			(u32)c->submit.lifecycle, c->inst_base);
 		pr_info("vgpu_rs[vm%u]: CHAN[%u] ho=0x%x cid=%u eng=0x%x flags=0x%x gtok=0x%x htok=0x%x mir=%d ce=%u pce=%u gr=%u dec=%u enc=%u sh=%u\n",
 			m->vm_id, ci, c->ho, c->cid, c->eng_type, c->flags,
 			c->guest_token, c->work_token, c->mirror_installed,
@@ -1225,7 +1235,7 @@ static void mdev_handle_doorbell(struct vgpu_rs_mdev *m, u32 off, u32 guest_tok)
 		static u32 unmap_dump = 0;
 		pr_info_ratelimited("vgpu_rs[vm%u]: DOORBELL off=0x%x tok=0x%x (unmapped — blocked)\n",
 				    m->vm_id, off, guest_tok);
-		if (unmap_dump++ == 0u)
+		if (unmap_dump++ < 4u)
 			mdev_dump_active_chans(m);
 	}
 	{

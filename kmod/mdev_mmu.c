@@ -1543,12 +1543,20 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return 0;
 
 	if (!pdb_valid) {
+		u32 raw_lo, raw_hi;
+		bool gsp_resolved = false;
+
 		if (mdev_guest_mem_rw(m, ch->inst_base + 0x200u, ch->inst_is_sys,
 				      snap_pdb, 8, false))
 			return -EIO;
 		pdb_lo = get_unaligned_le32(snap_pdb + 0);
 		pdb_hi = get_unaligned_le32(snap_pdb + 4);
-		if (!pdb_lo && !pdb_hi && ch->shadow && ch->shadow->hw_inst_cpu) {
+		raw_lo = pdb_lo;
+		raw_hi = pdb_hi;
+		/* GSP-RM initializes a shadowed channel's host-owned hw_inst, never the
+		 * guest's own instance block, which may still hold bytes of an earlier
+		 * use. So hw_inst decides, and the guest's block is only the fallback. */
+		if (ch->shadow && ch->shadow->hw_inst_cpu) {
 			/* If GSP-RM itself wrote PDB into host-owned hw_inst during ALLOC,
 			 * recover guest PDB by checking hw_inst+0x200 against priv_pd3_dma. */
 			u32 hlo = get_unaligned_le32((const u8 *)ch->shadow->hw_inst_cpu + 0x200u);
@@ -1565,6 +1573,7 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					pdb_hi = (u32)(gpa >> 32);
 					put_unaligned_le32(pdb_lo, snap_pdb + 0);
 					put_unaligned_le32(pdb_hi, snap_pdb + 4);
+					gsp_resolved = true;
 				} else if (htgt >= 2u) {
 					u64 orig_pa = 0;
 					bool orig_sys = false;
@@ -1573,7 +1582,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 						pdb_lo = (u32)(orig_pa & ~0xfffULL) |
 							 (orig_sys ? htgt : 0u) | (hlo & 0xffcu);
 						pdb_hi = (u32)(orig_pa >> 32);
-					} else {
+						gsp_resolved = true;
+					} else if (!raw_lo && !raw_hi) {
 						pdb_lo = hlo;
 						pdb_hi = hhi;
 					}
@@ -1606,8 +1616,17 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				put_unaligned_le32(pdb_hi, snap_pdb + 4);
 			}
 		}
-		if (!pdb_lo && !pdb_hi)
+		if (gsp_resolved && (raw_lo || raw_hi) &&
+		    (raw_hi != pdb_hi || ((raw_lo ^ pdb_lo) & ~0xfffu)))
+			pr_info_ratelimited("vgpu_rs[vm%u]: ho=0x%x ignoring stale guest PDB %08x:%08x, using GSP's %08x:%08x\n",
+					    m->vm_id, ch->ho, raw_hi, raw_lo, pdb_hi, pdb_lo);
+		/* Do not cache a PDB without an address: a later sync must look again. */
+		if (!pdb_hi && !(pdb_lo & ~0xfffu)) {
+			if (pdb_lo)
+				pr_warn_ratelimited("vgpu_rs[vm%u]: ho=0x%x has no usable PDB yet (%08x)\n",
+						    m->vm_id, ch->ho, pdb_lo);
 			return 0;
+		}
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		if (!ch->guest_pdb_valid) {
 			memcpy(ch->guest_pdb, snap_pdb, sizeof(snap_pdb));
