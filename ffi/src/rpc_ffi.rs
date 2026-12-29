@@ -12,6 +12,10 @@ use vgpu_core::arch::{
 };
 use vgpu_core::rpc_med::{AllocClassKind, compute_guest_work_token};
 use vgpu_core::types::VramSlice;
+use vgpu_hw::guest_abi::{
+    ABI_NATIVE, AbiResolution, RequestAction, guest_ctrl_hdr, local_reply, resolve_guest_abi,
+    translate_reply, translate_request,
+};
 use vgpu_hw::mdev_rpc::{
     ChanAllocCommit, ChanShadowPrep, EnginePreAction, GoldenPromoteAction, PromoteEntryMeta,
     RPC_MAX_CHAN_INSTS, RpcMedOps, RpcRawResult, RpcVmCfg, SingletonClaim, VasReserveLevel,
@@ -934,4 +938,143 @@ pub extern "C" fn vgpu_profile_alloc_kind_v1(profile_id: u32, hcls: u32) -> u32 
         Some(AllocClassKind::Channel) => 6,
         _ => 0,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Guest driver ABI translation (guest driver release != host GSP firmware)
+// ---------------------------------------------------------------------------
+
+/// `vgpu_guest_abi_resolve_v1`: version string not recognized, native ABI kept.
+pub const VGPU_GUEST_ABI_UNRECOGNIZED: i32 = 1;
+/// `vgpu_guest_abi_request_v1`: `out` holds the guest's reply, do not forward.
+pub const VGPU_GUEST_ABI_LOCAL_REPLY: i32 = 1;
+
+/// Selects the guest ABI from a `SET_GUEST_SYSTEM_INFO` (`fn 1`) payload.
+/// Returns [`VGPU_OK`], [`VGPU_GUEST_ABI_UNRECOGNIZED`], or
+/// [`VGPU_ERR_UNSUPPORTED`](crate::VGPU_ERR_UNSUPPORTED) for driver branches
+/// that cannot be translated.
+///
+/// # Safety
+/// `payload` must point to `len` readable bytes and `out_abi` to a writable `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_abi_resolve_v1(
+    profile_id: u32,
+    payload: *const u8,
+    len: usize,
+    out_abi: *mut u32,
+) -> i32 {
+    if payload.is_null() || out_abi.is_null() || !out_abi.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `payload` points to `len` readable bytes.
+    let info = unsafe { slice::from_raw_parts(payload, len) };
+    let Some(profile) = profile_from_id(profile_id) else {
+        return VGPU_ERR_INVAL;
+    };
+    let (rc, abi) = match resolve_guest_abi(profile, info) {
+        AbiResolution::Supported(id) => (VGPU_OK, id),
+        AbiResolution::Unrecognized => (VGPU_GUEST_ABI_UNRECOGNIZED, ABI_NATIVE),
+        AbiResolution::Unsupported => (crate::VGPU_ERR_UNSUPPORTED, ABI_NATIVE),
+    };
+    // SAFETY: `out_abi` validated non-null and aligned.
+    unsafe { ptr::write(out_abi, abi) };
+    rc
+}
+
+/// Size of the guest's `GSP_RM_CONTROL` header; `native_hdr` for the native ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_guest_abi_ctrl_hdr_v1(abi_id: u32, native_hdr: u32) -> u32 {
+    guest_ctrl_hdr(abi_id)
+        .and_then(|h| u32::try_from(h).ok())
+        .unwrap_or(native_hdr)
+}
+
+/// Rewrites a guest request into the host ABI. Returns [`VGPU_OK`] when `out`
+/// holds a request for the mediator, or [`VGPU_GUEST_ABI_LOCAL_REPLY`] when it
+/// holds the final guest reply (with `*out_rpc_res`).
+///
+/// # Safety
+/// `req` (`req_len` bytes) and `out` (`out_cap` bytes) must be valid and
+/// disjoint; `out_len` and `out_rpc_res` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_abi_request_v1(
+    abi_id: u32,
+    fn_num: u32,
+    req: *const u8,
+    req_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_rpc_res: *mut u32,
+) -> i32 {
+    if req.is_null()
+        || out.is_null()
+        || out_len.is_null()
+        || !out_len.is_aligned()
+        || out_rpc_res.is_null()
+        || !out_rpc_res.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `req` points to `req_len` readable bytes.
+    let guest = unsafe { slice::from_raw_parts(req, req_len) };
+    // SAFETY: Caller guarantees `out` is writable for `out_cap` bytes and disjoint.
+    let dst = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+    let (rc, len, res) = match translate_request(abi_id, fn_num, guest, dst) {
+        RequestAction::Forward(n) => (VGPU_OK, n, 0),
+        RequestAction::Reply { rpc_result, status } => {
+            let Some(n) = local_reply(fn_num, guest, status, dst) else {
+                return VGPU_ERR_INVAL;
+            };
+            (VGPU_GUEST_ABI_LOCAL_REPLY, n, rpc_result)
+        }
+    };
+    // SAFETY: `out_len` validated non-null and aligned.
+    unsafe { ptr::write(out_len, len) };
+    // SAFETY: `out_rpc_res` validated non-null and aligned.
+    unsafe { ptr::write(out_rpc_res, res) };
+    rc
+}
+
+/// Rewrites a host-ABI reply payload into the guest ABI.
+///
+/// # Safety
+/// `guest_req` and `host_rsp` must be readable for their lengths, `out` writable
+/// for `out_cap` bytes and disjoint from both; `out_len` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_guest_abi_reply_v1(
+    abi_id: u32,
+    fn_num: u32,
+    guest_req: *const u8,
+    guest_req_len: usize,
+    host_rsp: *const u8,
+    host_rsp_len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if guest_req.is_null()
+        || (host_rsp.is_null() && host_rsp_len != 0)
+        || out.is_null()
+        || out_len.is_null()
+        || !out_len.is_aligned()
+    {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: Caller guarantees `guest_req` points to `guest_req_len` readable bytes.
+    let greq = unsafe { slice::from_raw_parts(guest_req, guest_req_len) };
+    let hrsp = if host_rsp_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Non-null; caller guarantees `host_rsp_len` readable bytes.
+        unsafe { slice::from_raw_parts(host_rsp, host_rsp_len) }
+    };
+    // SAFETY: Caller guarantees `out` is writable for `out_cap` bytes and disjoint.
+    let dst = unsafe { slice::from_raw_parts_mut(out, out_cap) };
+    let Some(n) = translate_reply(abi_id, fn_num, greq, hrsp, dst) else {
+        return VGPU_ERR_INVAL;
+    };
+    // SAFETY: `out_len` validated non-null and aligned.
+    unsafe { ptr::write(out_len, n) };
+    VGPU_OK
 }

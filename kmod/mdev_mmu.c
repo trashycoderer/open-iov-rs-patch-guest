@@ -504,14 +504,121 @@ err_alloc:
 	return -ENOMEM;
 }
 
+static void mdev_mark_all_dirs_child_dirty_locked(struct vgpu_rs_mdev *m)
+{
+	u8 max_dir_lvl = mdev_is_v3(m) ? 3u : 2u;
+	struct vgpu_pt_node *node;
+
+	lockdep_assert_held(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		u8 lvl = node->level & 0x7fu;
+
+		if (lvl <= max_dir_lvl || (mdev_is_v3(m) && lvl == 6u))
+			node->child_dirty = true;
+	}
+}
+
+/* Split every mirrored 64 KiB / 2 MiB VID leaf that covers a channel's future
+ * instance block, BEFORE that channel is published. The mirror then maps only the
+ * 4 KiB instance block READ_ONLY. Without this, mdev_protect_inst_base_ptes() makes
+ * the whole large page READ_ONLY, and R575+ guests fault: their CeUtils channel
+ * writes the framebuffer through a 2 MiB identity map.
+ *
+ * m->inst_pending stays set (so concurrent mirrors also split) until the caller
+ * clears it after the channel is active and protected. Best effort: any large leaf
+ * left writable is still locked by mdev_protect_inst_base_ptes(). */
+void mdev_split_inst_base_leaves(struct vgpu_rs_mdev *m, u64 inst_base)
+{
+	struct vgpu_pt_node *node;
+	bool is_v3 = mdev_is_v3(m);
+	bool any = false, any_multi = false;
+	u64 target_lo = m->slice.base + inst_base;
+	u64 target_hi = target_lo + 0x1000ULL;
+	unsigned long flags;
+
+	if (!inst_base)
+		return;
+	spin_lock_irqsave(&m->pdb_lock, flags);
+	m->inst_pending = inst_base;
+	spin_unlock_irqrestore(&m->pdb_lock, flags);
+
+	mutex_lock(&m->pt_lock);
+	list_for_each_entry(node, &m->pt_list, lnode) {
+		const u64 *tbl = (const u64 *)node->cpu;
+		u32 cnt, step, j;
+		u64 leaf_sz;
+
+		if (!tbl)
+			continue;
+		if (node->level == 5u) {
+			cnt = 32u;
+			step = 1u;
+			leaf_sz = 0x10000ULL;
+		} else if (node->level == 0u) {
+			cnt = 512u;
+			step = 2u;
+			leaf_sz = 0x200000ULL;
+		} else {
+			continue;
+		}
+		for (j = 0; j < cnt; j += step) {
+			u64 e = tbl[j];
+			u64 pa;
+
+			if (!(e & 1ULL) || ((e >> 1) & 3ULL) != 0ULL)
+				continue;
+			pa = (is_v3 ? (e & 0x000000fffffff000ULL)
+				    : (((e >> 8) & 0x01ffffffULL) << 12)) & ~(leaf_sz - 1ULL);
+			if (pa >= target_hi || pa + leaf_sz <= target_lo)
+				continue;
+			node->hash_valid = false;
+			node->dirty = true;
+			any = true;
+			if (mdev_propagate_child_dirty(node))
+				any_multi = true;
+			break;
+		}
+	}
+	if (any_multi)
+		mdev_mark_all_dirs_child_dirty_locked(m);
+	if (any) {
+		m->vas_fast_epoch++;
+		atomic_set(&m->pt_vram_dirty, 1);
+	}
+	mutex_unlock(&m->pt_lock);
+
+	if (any) {
+		int rc = mdev_sync_all_vas(m);
+
+		if (rc)
+			pr_warn_ratelimited("vgpu_rs[vm%u]: splitting large pages around inst=0x%llx failed rc=%d\n",
+					    m->vm_id, inst_base, rc);
+		else
+			pr_info_ratelimited("vgpu_rs[vm%u]: split large pages around channel inst=0x%llx\n",
+					    m->vm_id, inst_base);
+	}
+}
+
+void mdev_split_inst_base_done(struct vgpu_rs_mdev *m)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&m->pdb_lock, flags);
+	m->inst_pending = 0ULL;
+	spin_unlock_irqrestore(&m->pdb_lock, flags);
+}
+
 /* Downgrade any already-mirrored writable VID leaf PTE overlapping a newly
- * allocated channel's inst_base to READ_ONLY in-place + flush MMU (Astra #6). */
+ * allocated channel's inst_base to READ_ONLY in-place + flush MMU (Astra #6).
+ * Large leaves are normally split beforehand; one that is still whole is locked
+ * here and marked dirty so that the next mirror pass splits it. */
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 {
 	struct vgpu_pt_node *node;
 	u64 target_lo = m->slice.base + inst_base;
 	u64 target_hi = target_lo + 0x1000ULL;
 	bool changed = false;
+	bool any_multi = false;
 	int rc = 0;
 
 	if (!inst_base)
@@ -547,6 +654,10 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 						if (pa < target_hi && pa + 0x10000ULL > target_lo) {
 							WRITE_ONCE(tbl[j], e | ro_bit);
 							changed = true;
+							node->hash_valid = false;
+							node->dirty = true;
+							if (mdev_propagate_child_dirty(node))
+								any_multi = true;
 						}
 					}
 				}
@@ -559,12 +670,18 @@ int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base)
 						if (pa < target_hi && pa + 0x200000ULL > target_lo) {
 							WRITE_ONCE(tbl[j * 2u], e | ro_bit);
 							changed = true;
+							node->hash_valid = false;
+							node->dirty = true;
+							if (mdev_propagate_child_dirty(node))
+								any_multi = true;
 						}
 					}
 				}
 			}
 		}
 	}
+	if (any_multi)
+		mdev_mark_all_dirs_child_dirty_locked(m);
 	if (changed) {
 		m->vas_fast_epoch++;
 		wmb();
@@ -683,6 +800,8 @@ u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap)
 			continue;
 		dst[cnt++] = ch->inst_base;
 	}
+	if (m->inst_pending && cnt < cap)
+		dst[cnt++] = m->inst_pending;
 	spin_unlock_irqrestore(&m->pdb_lock, flags);
 	return cnt;
 }

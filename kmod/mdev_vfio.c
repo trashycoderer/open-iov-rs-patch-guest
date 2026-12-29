@@ -1490,6 +1490,8 @@ static void vgpu_vfio_release(struct vfio_device *vdev)
 	kvfree(m->rpc_tx_host_buf);
 	kvfree(m->rpc_rsp_buf);
 	kvfree(m->rpc_frame_buf);
+	kvfree(m->abi_req_buf);
+	kvfree(m->abi_rsp_buf);
 	kfree(m->q_ptes);
 }
 
@@ -3697,10 +3699,13 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	m->rpc_tx_host_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_rsp_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->rpc_frame_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	m->abi_req_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
+	m->abi_rsp_buf = kvzalloc(VGPU_RX_BUF_SIZE, GFP_KERNEL);
 	m->bar1_slot = VGPU_MDEV_BAR1_MAX_SLOTS_CAP;
 	if (!m->bar0_model || !m->hmap || !m->tmap || !m->rel_fsm || !m->fence_q ||
 	    !m->bar1_scratch || !m->vas_scratch || !m->ce_batch_state ||
-	    !m->rpc_req_buf || !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf) {
+	    !m->rpc_req_buf || !m->rpc_tx_host_buf || !m->rpc_rsp_buf || !m->rpc_frame_buf ||
+	    !m->abi_req_buf || !m->abi_rsp_buf) {
 		rc = -ENOMEM;
 		goto err_put;
 	}

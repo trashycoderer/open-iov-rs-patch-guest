@@ -1205,6 +1205,22 @@ uint32_t vgpu_profile_is_tracked_alloc_v1(uint32_t profile_id, uint32_t hcls);
 #define VGPU_ALLOC_KIND_CHANNEL      6u
 uint32_t vgpu_profile_alloc_kind_v1(uint32_t profile_id, uint32_t hcls);
 
+/* Guest driver ABI translation: guest driver release != host GSP firmware.
+ * abi_id 0 is the native ABI (no translation). See docs/GUEST_DRIVER_VERSIONS.md. */
+#define VGPU_GUEST_ABI_UNRECOGNIZED  1
+#define VGPU_GUEST_ABI_LOCAL_REPLY   1
+int32_t  vgpu_guest_abi_resolve_v1(uint32_t profile_id, const uint8_t *payload, size_t len,
+                                   uint32_t *out_abi);
+uint32_t vgpu_guest_abi_ctrl_hdr_v1(uint32_t abi_id, uint32_t native_hdr);
+int32_t  vgpu_guest_abi_request_v1(uint32_t abi_id, uint32_t fn_num,
+                                   const uint8_t *req, size_t req_len,
+                                   uint8_t *out, size_t out_cap,
+                                   size_t *out_len, uint32_t *out_rpc_res);
+int32_t  vgpu_guest_abi_reply_v1(uint32_t abi_id, uint32_t fn_num,
+                                 const uint8_t *guest_req, size_t guest_req_len,
+                                 const uint8_t *host_rsp, size_t host_rsp_len,
+                                 uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* PR #4: Host-owned immutable physical-CE shadow command ring FFI */
 #define VGPU_CE_SHADOW_DEFAULT_PB_DW  262144u
 #define VGPU_CE_SHADOW_MAX_LEASES     64u

@@ -1430,3 +1430,84 @@ fn ffi_fbheap_avail_slices_respects_fragmentation_and_quarantine() {
         assert_eq!(vgpu_fbheap_avail_slices_v1(h, four_gib), 2);
     }
 }
+
+#[test]
+fn guest_abi_translation_ffi_round_trip() {
+    use vgpu_ffi::{
+        VGPU_GUEST_ABI_LOCAL_REPLY, VGPU_GUEST_ABI_UNRECOGNIZED, vgpu_guest_abi_ctrl_hdr_v1,
+        vgpu_guest_abi_reply_v1, vgpu_guest_abi_request_v1, vgpu_guest_abi_resolve_v1,
+    };
+    let resolve = |ver: &[u8]| {
+        let mut info = [0u8; 540];
+        info[24..24 + ver.len()].copy_from_slice(ver);
+        let mut abi = u32::MAX;
+        let rc = unsafe {
+            vgpu_guest_abi_resolve_v1(
+                VGPU_CHIP_PROFILE_GA102_RTX3090,
+                info.as_ptr(),
+                info.len(),
+                &raw mut abi,
+            )
+        };
+        (rc, abi)
+    };
+    assert_eq!(resolve(b"570.144"), (VGPU_OK, 0));
+    assert_eq!(resolve(b"595.45.04"), (VGPU_ERR_UNSUPPORTED, 0));
+    assert_eq!(resolve(b"?"), (VGPU_GUEST_ABI_UNRECOGNIZED, 0));
+    let (rc, abi) = resolve(b"580.126.09");
+    assert_eq!(rc, VGPU_OK);
+    assert_ne!(abi, 0);
+    assert_eq!(vgpu_guest_abi_ctrl_hdr_v1(0, 24), 24);
+    assert_eq!(vgpu_guest_abi_ctrl_hdr_v1(abi, 24), 40);
+
+    let mut out = [0u8; 256];
+    let (mut len, mut res) = (0usize, 0u32);
+    let mut send = |cmd: u32, out: &mut [u8; 256]| {
+        let mut req = [0u8; 44];
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..20].copy_from_slice(&4u32.to_le_bytes());
+        req[40..44].copy_from_slice(&[1, 2, 3, 4]);
+        let rc = unsafe {
+            vgpu_guest_abi_request_v1(
+                abi,
+                76,
+                req.as_ptr(),
+                req.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &raw mut len,
+                &raw mut res,
+            )
+        };
+        (rc, len, res, req)
+    };
+    // R580-only command whose ID means something else to R570 firmware.
+    let (rc, n, r, _) = send(0x2080_0a7a, &mut out);
+    assert_eq!((rc, n, r), (VGPU_GUEST_ABI_LOCAL_REPLY, 44, 0));
+    assert_eq!(out[12..16], 0x56u32.to_le_bytes());
+
+    let (rc, n, _, req) = send(0xc36f_0108, &mut out);
+    assert_eq!((rc, n), (VGPU_OK, 28));
+    assert_eq!(out[24..28], [1, 2, 3, 4]);
+    let mut back = [0u8; 256];
+    let mut back_len = 0usize;
+    let rc = unsafe {
+        vgpu_guest_abi_reply_v1(
+            abi,
+            76,
+            req.as_ptr(),
+            req.len(),
+            out.as_ptr(),
+            n,
+            back.as_mut_ptr(),
+            back.len(),
+            &raw mut back_len,
+        )
+    };
+    assert_eq!((rc, back_len), (VGPU_OK, 44));
+    assert_eq!(back[..44], req);
+    let rc = unsafe {
+        vgpu_guest_abi_resolve_v1(VGPU_CHIP_PROFILE_NONE, ptr::null(), 0, ptr::null_mut())
+    };
+    assert_eq!(rc, VGPU_ERR_INVAL);
+}

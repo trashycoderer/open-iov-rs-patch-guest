@@ -308,6 +308,7 @@ struct vgpu_rs_mdev {
 	struct vgpu_vas_scratch *vas_scratch;
 	struct vgpu_ce_batch_state *ce_batch_state;
 	u64 inst_snap[VGPU_MDEV_MAX_CHANS];
+	u64 inst_pending;	/* pdb_lock: instance block of a channel about to be published */
 	u64 ce_inst_snap[VGPU_MDEV_MAX_CHANS];
 	u64 rpc_inst_snap[VGPU_MDEV_MAX_CHANS];
 	struct {
@@ -334,6 +335,15 @@ struct vgpu_rs_mdev {
 	u8 *rpc_tx_host_buf;
 	u8 *rpc_rsp_buf;
 	u8 *rpc_frame_buf;
+	/* Guest driver ABI translation (GSP kthread only). abi_req_buf holds the current
+	 * request in host ABI, abi_rsp_buf the current reply in guest ABI. */
+	u32 guest_abi; /* 0 = native */
+	bool guest_abi_refused;
+	u8 *abi_req_buf;
+	u8 *abi_rsp_buf;
+	bool abi_try_thermal_alt; /* resend a refused thermal query under its other ID */
+	const u8 *abi_guest_req;
+	size_t abi_guest_req_len;
 	u32 split_fn;
 	u32 split_seq;
 	size_t split_rem;
@@ -771,6 +781,8 @@ int mdev_pt_sync_shared_shadow_root_locked(struct vgpu_rs_mdev *m,
 					   bool is_v3,
 					   bool force_refresh);
 void mdev_pt_free_shadow_root(struct vgpu_rs_dev *d, struct vgpu_pt_node *pt);
+void mdev_split_inst_base_leaves(struct vgpu_rs_mdev *m, u64 inst_base);
+void mdev_split_inst_base_done(struct vgpu_rs_mdev *m);
 int mdev_protect_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
 void mdev_invalidate_inst_base_ptes(struct vgpu_rs_mdev *m, u64 inst_base);
 u32 mdev_snapshot_inst_bases(struct vgpu_rs_mdev *m, u64 *dst, u32 cap);

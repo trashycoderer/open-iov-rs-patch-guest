@@ -13,6 +13,8 @@ pub mod fw;
 pub mod ga102;
 pub mod gb10;
 pub mod gb202;
+pub mod guest_abi;
+mod guest_abi_tables;
 pub mod guest_boot;
 pub mod host_boot;
 pub mod mdev_ce;

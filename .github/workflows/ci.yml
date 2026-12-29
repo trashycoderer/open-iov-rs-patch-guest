@@ -27,7 +27,30 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Validate shell scripts syntax
-        run: bash -n scripts/*.sh
+        run: bash -n scripts/*.sh tools/*.sh
+
+  kmod:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Install kernel headers (>= 6.13)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-headers-generic-hwe-24.04 libelf-dev
+          KDIR="$(ls -d /usr/src/linux-headers-*-generic | sort -V | tail -n 1)"
+          echo "KDIR=${KDIR}" >> "${GITHUB_ENV}"
+
+      - name: Check TCB exports are panic-free
+        run: make -C kmod rust-obj-check
+
+      - name: Build and audit vgpu_rs.ko
+        run: make -C kmod modules elf-audit KDIR="${KDIR}"
 
   verus:
     runs-on: ubuntu-latest

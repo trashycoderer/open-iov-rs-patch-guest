@@ -8,6 +8,15 @@
 static void mdev_golden_reset_unlocked(struct vgpu_rs_dev *d, bool force_hw_stopped);
 static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh);
 
+/* NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2: R575+ guests send the _PHYSICAL ID. R570
+ * headers publish neither, so ask for that one first and fall back to the other. */
+#define CTRL_THERMAL_EXECUTE_V2		 0x20800513u
+#define CTRL_THERMAL_EXECUTE_V2_PHYSICAL 0x20808513u
+
+static bool vgpu_log_ctrl;
+module_param_named(log_ctrl, vgpu_log_ctrl, bool, 0644);
+MODULE_PARM_DESC(log_ctrl, "Log every guest RM control, with parameters for sensor (thermal, power) commands (default 0)");
+
 DEFINE_MUTEX(g_singleton_lock);
 struct vgpu_singleton_slot g_sgl_0afe;
 struct vgpu_singleton_slot g_sgl_0a9f;
@@ -440,8 +449,11 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 	}
 
 	rc = vfio_dma_rw(&m->vdev, gsp_args_gpa, &mq, sizeof(mq), false);
-	if (rc)
+	if (rc) {
+		pr_err("vgpu_rs[vm%u]: MQ args read failed gpa=0x%llx rc=%d\n",
+		       m->vm_id, gsp_args_gpa, rc);
 		return rc;
+	}
 
 	if (!mq.shared_mem_pa || !mq.pte_count || mq.pte_count > 1024u) {
 		pr_err("vgpu_rs[vm%u]: invalid MQ args pa=0x%llx ptes=%u\n",
@@ -496,6 +508,10 @@ static int guest_parse_and_link_queues(struct vgpu_rs_mdev *m, u64 rmargs_gpa, b
 
 	if (!m->q_cmd_mc || !m->q_stat_mc)
 		return -EINVAL;
+
+	/* A (re)booted guest may run another driver: native until it reports its version. */
+	m->guest_abi = 0;
+	m->guest_abi_refused = false;
 
 	/* Write status TX header + RX header (SWAP_RX) */
 	memset(&tx, 0, sizeof(tx));
@@ -819,10 +835,69 @@ static u32 mdev_remap_handle_in(struct vgpu_rs_mdev *m, u32 gh)
 	return gh;
 }
 
+static size_t mdev_native_ctrl_hdr(struct vgpu_rs_mdev *m)
+{
+	return mdev_is_zero_fb(m) ? 40u : 24u;
+}
+
+/* log_ctrl=1: one line per control; non-zero parameter rows for thermal and power ones. */
+static void mdev_log_ctrl(struct vgpu_rs_mdev *m, const char *what, u32 fn, u32 rpc_res,
+			  const u8 *payload, size_t len, size_t hdr)
+{
+	u32 cmd, group, size;
+	size_t off, body;
+
+	if (!READ_ONCE(vgpu_log_ctrl) || fn != RPC_FN_GSP_RM_CONTROL || len < 24u)
+		return;
+	cmd = get_unaligned_le32(payload + 8u);
+	size = get_unaligned_le32(payload + 16u);
+	pr_info("vgpu_rs[vm%u]: ctrl %s cmd=0x%08x size=%u status=0x%x rpc_res=0x%x abi=%u\n",
+		m->vm_id, what, cmd, size, get_unaligned_le32(payload + 12u), rpc_res,
+		m->guest_abi);
+	group = cmd >> 8;
+	if (len <= hdr || (group != 0x208005u && group != 0x208085u &&
+			   group != 0x208026u && group != 0x2080a6u &&
+			   group != 0x208027u && group != 0x2080a7u))
+		return;
+	body = min3(len - hdr, (size_t)size, (size_t)17408u);
+	for (off = 0; off < body; off += 32u) {
+		size_t n = min_t(size_t, body - off, 32u);
+
+		if (memchr_inv(payload + hdr + off, 0, n))
+			pr_info("vgpu_rs[vm%u]: ctrl %s 0x%08x +%04zx: %*ph\n",
+				m->vm_id, what, cmd, off, (int)n, payload + hdr + off);
+	}
+}
+
+/* Post a host-ABI reply to the request being handled, in the guest's ABI. */
+static int mdev_post_guest_reply(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_res, u32 rpc_seq,
+				 const u8 *payload, size_t len)
+{
+	size_t out_len = 0;
+
+	if (!m->guest_abi || !m->abi_guest_req)
+		return guest_post_status_record(m, fn, rpc_res, rpc_seq, payload, len);
+	if (vgpu_guest_abi_reply_v1(m->guest_abi, fn, m->abi_guest_req, m->abi_guest_req_len,
+				    payload, len, m->abi_rsp_buf, VGPU_RX_BUF_SIZE,
+				    &out_len) != VGPU_OK) {
+		pr_err_ratelimited("vgpu_rs[vm%u]: reply translation failed fn=%u len=%zu\n",
+				   m->vm_id, fn, len);
+		return guest_post_status_record(m, fn, rpc_res ? rpc_res : 0xffffu, rpc_seq,
+						m->abi_guest_req, m->abi_guest_req_len);
+	}
+	return guest_post_status_record(m, fn, rpc_res, rpc_seq, m->abi_rsp_buf, out_len);
+}
+
 static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res,
 				   uint32_t rpc_seq, const uint8_t *payload, size_t len)
 {
 	struct vgpu_rs_mdev *m = vctx;
+
+	mdev_log_ctrl(m, "reply", fn_num, rpc_res, payload, len, mdev_native_ctrl_hdr(m));
+	if (m->abi_try_thermal_alt && fn_num == RPC_FN_GSP_RM_CONTROL &&
+	    (rpc_res == 0x56u || (len >= 16u && get_unaligned_le32(payload + 12u) == 0x56u)))
+		return; /* guest_handle_one_rpc() resends it and posts that reply */
+	m->abi_try_thermal_alt = false;
 
 	if (rpc_res == 0x56u ||
 	    (fn_num == RPC_FN_GSP_RM_CONTROL && len >= 16u &&
@@ -857,7 +932,7 @@ static void mdev_rpc_post_reply_cb(void *vctx, uint32_t fn_num, uint32_t rpc_res
 			mutex_unlock(&m->chan_lock);
 		}
 	}
-	guest_post_status_record(m, fn_num, rpc_res, rpc_seq, payload, len);
+	mdev_post_guest_reply(m, fn_num, rpc_res, rpc_seq, payload, len);
 }
 
 static int32_t mdev_rpc_host_raw_cb(void *vctx, uint32_t fn_num, const uint8_t *tx, size_t tx_len,
@@ -1378,6 +1453,9 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 	struct vgpu_guest_chan *bound_ch = NULL;
 	u32 k;
 
+	if (!info->inst_is_sys)
+		mdev_split_inst_base_leaves(m, info->inst_base);
+
 	mutex_lock(&m->chan_lock);
 	for (k = 0; k < ARRAY_SIZE(m->chans); k++) {
 		if (!m->chans[k].active &&
@@ -1546,6 +1624,7 @@ static void mdev_rpc_alloc_chan_commit_cb(void *vctx, const struct vgpu_chan_all
 		mutex_unlock(&m->chan_lock);
 		atomic_set(&m->pt_vram_dirty, 1);
 	}
+	mdev_split_inst_base_done(m);
 }
 
 static void mdev_rpc_alloc_tsg_commit_cb(void *vctx, uint32_t hc, uint32_t hp,
@@ -2638,8 +2717,9 @@ static void mdev_rpc_unset_pd_commit_cb(void *vctx, uint32_t hc, uint32_t hvas)
 	mutex_unlock(&m->chan_lock);
 }
 
-static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
-				 u8 *payload, size_t payload_len)
+/* `payload` is in the HOST firmware ABI here; replies go through mdev_post_guest_reply(). */
+static void guest_mediate_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
+				  u8 *payload, size_t payload_len)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	struct vgpu_rpc_vm_cfg cfg = {
@@ -2702,7 +2782,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	m->rpc_count++;
 	if (!m->rpc_tx_host_buf || !m->rpc_rsp_buf || payload_len > VGPU_RX_BUF_SIZE ||
 	    !mdev_slice_lease_valid(m) || !mdev_rpc_dispatch_allowed(m)) {
-		guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+		mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 		return;
 	}
 	if (fn == RPC_FN_DUP_OBJECT && payload_len >= 20u) {
@@ -2719,7 +2799,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			dup_tracked = true;
 		mutex_unlock(&m->chan_lock);
 		if (dup_tracked) {
-			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 			return;
 		}
 	}
@@ -2737,7 +2817,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 					       !READ_ONCE(m->unmap_inval_active) ||
 					       kthread_should_stop(),
 					       msecs_to_jiffies(32000)) == 0) {
-				guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+				mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 				return;
 			}
 		}
@@ -2749,12 +2829,12 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 			full = true;
 		mutex_unlock(&m->chan_lock);
 		if (full) {
-			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 			return;
 		}
 		pending_am = kzalloc(sizeof(*pending_am), GFP_KERNEL);
 		if (!pending_am) {
-			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 			return;
 		}
 	}
@@ -2788,7 +2868,7 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 		mutex_unlock(&m->pin_lock);
 		if (reject_ambig) {
 			kfree(pending_am);
-			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			mdev_post_guest_reply(m, fn, 0x1fu, rpc_seq, payload, payload_len);
 			return;
 		}
 	}
@@ -2914,6 +2994,86 @@ static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
 	}
 }
 
+/* Resolve the guest driver ABI from SET_GUEST_SYSTEM_INFO, the first RPC that names
+ * the guest driver version. */
+static void guest_detect_abi(struct vgpu_rs_mdev *m, const u8 *payload, size_t payload_len)
+{
+	struct vgpu_rs_dev *d = m->parent;
+	u32 profile = d->chip_detected ? d->chip.profile_id : VGPU_PROFILE_NONE;
+	const char *ver = "";
+	int ver_len = 0;
+	u32 abi = 0;
+	int rc;
+
+	if (payload_len > 24u) {
+		ver = (const char *)payload + 24u;
+		ver_len = (int)strnlen(ver, min_t(size_t, payload_len - 24u, 32u));
+	}
+	rc = vgpu_guest_abi_resolve_v1(profile, payload, payload_len, &abi);
+	m->guest_abi = abi;
+	m->guest_abi_refused = false;
+	if (rc == VGPU_OK) {
+		pr_info("vgpu_rs[vm%u]: guest driver %*pE: %s ABI (map %u)\n",
+			m->vm_id, ver_len, ver, abi ? "translated" : "native", abi);
+	} else if (rc == VGPU_GUEST_ABI_UNRECOGNIZED) {
+		pr_warn("vgpu_rs[vm%u]: guest driver version not recognized, assuming host firmware ABI\n",
+			m->vm_id);
+	} else {
+		m->guest_abi_refused = true;
+		pr_err("vgpu_rs[vm%u]: guest driver %*pE is not supported; use a 570, 575, 580 or 590 branch driver (620+ is experimental on R570 hosts)\n",
+		       m->vm_id, ver_len, ver);
+	}
+}
+
+static void guest_handle_one_rpc(struct vgpu_rs_mdev *m, u32 fn, u32 rpc_seq,
+				 u8 *payload, size_t payload_len)
+{
+	size_t host_len = 0;
+	u32 rpc_res = 0;
+	int rc;
+
+	if (fn == RPC_FN_SET_GUEST_SYS_INFO)
+		guest_detect_abi(m, payload, payload_len);
+	if (m->guest_abi_refused && fn != RPC_FN_UNLOAD_GUEST) {
+		guest_post_status_record(m, fn, 0x56u, rpc_seq, payload, payload_len);
+		return;
+	}
+	mdev_log_ctrl(m, "request", fn, 0, payload, payload_len,
+		      vgpu_guest_abi_ctrl_hdr_v1(m->guest_abi, (u32)mdev_native_ctrl_hdr(m)));
+	if (!m->guest_abi) {
+		guest_mediate_one_rpc(m, fn, rpc_seq, payload, payload_len);
+		return;
+	}
+	rc = vgpu_guest_abi_request_v1(m->guest_abi, fn, payload, payload_len,
+				       m->abi_req_buf, VGPU_RX_BUF_SIZE,
+				       &host_len, &rpc_res);
+	if (rc != VGPU_OK) {
+		if (rc != VGPU_GUEST_ABI_LOCAL_REPLY) {
+			guest_post_status_record(m, fn, 0x1fu, rpc_seq, payload, payload_len);
+			return;
+		}
+		pr_info_ratelimited("vgpu_rs[vm%u]: guest-only RPC answered locally fn=%u id=0x%08x rpc_res=0x%x\n",
+				    m->vm_id, fn,
+				    get_unaligned_le32(payload + (fn == RPC_FN_GSP_RM_ALLOC ? 12u : 8u)),
+				    rpc_res);
+		guest_post_status_record(m, fn, rpc_res, rpc_seq, m->abi_req_buf, host_len);
+		return;
+	}
+	m->abi_guest_req = payload;
+	m->abi_guest_req_len = payload_len;
+	m->abi_try_thermal_alt = fn == RPC_FN_GSP_RM_CONTROL && host_len >= 24u &&
+		get_unaligned_le32(m->abi_req_buf + 8u) == CTRL_THERMAL_EXECUTE_V2_PHYSICAL;
+	guest_mediate_one_rpc(m, fn, rpc_seq, m->abi_req_buf, host_len);
+	if (m->abi_try_thermal_alt) {
+		/* Still set: the host refused the first ID and nothing was posted. */
+		m->abi_try_thermal_alt = false;
+		put_unaligned_le32(CTRL_THERMAL_EXECUTE_V2, m->abi_req_buf + 8u);
+		guest_mediate_one_rpc(m, fn, rpc_seq, m->abi_req_buf, host_len);
+	}
+	m->abi_guest_req = NULL;
+	m->abi_guest_req_len = 0;
+}
+
 static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 {
 	__le32 wp_le = 0;
@@ -2989,8 +3149,10 @@ static void guest_poll_cmd_queue(struct vgpu_rs_mdev *m)
 		rpc_seq = get_unaligned_le32(m->rpc_req_buf + 0x30u + 0x18u);
 		{
 			size_t expected_pl = payload_len;
-			/* R580 (580.178.04) rpc_gsp_rm_control_v03_00 header is 40 bytes vs 24 bytes on R570. */
-			size_t ctrl_hdr = mdev_is_zero_fb(m) ? 40u : 24u;
+			/* rpc_gsp_rm_control_v03_00 header: 24 bytes on R570, 40 bytes from R575.
+			 * This is the GUEST's header size; the host's may differ. */
+			size_t ctrl_hdr = vgpu_guest_abi_ctrl_hdr_v1(m->guest_abi,
+								     mdev_is_zero_fb(m) ? 40u : 24u);
 			if (fn == RPC_FN_GSP_RM_CONTROL && payload_len >= 20 &&
 			    elem_count == 16u) {
 				u32 ps = get_unaligned_le32(m->rpc_req_buf + GSPRM_RECORD_PAYLOAD_OFF + 16);
@@ -3221,8 +3383,17 @@ int vgpu_rs_gsp_thread(void *data)
 				m->q_pte_count = 0;
 				mdev_restart_admission_after_reset(m);
 			}
-			if (mdev_rpc_dispatch_allowed(m))
-				guest_parse_and_link_queues(m, boot_gpa, boot_is_cot);
+			if (mdev_rpc_dispatch_allowed(m)) {
+				int lrc = guest_parse_and_link_queues(m, boot_gpa, boot_is_cot);
+
+				if (lrc)
+					pr_err("vgpu_rs[vm%u]: guest boot not started: queue setup failed rc=%d\n",
+					       m->vm_id, lrc);
+			} else {
+				pr_err("vgpu_rs[vm%u]: guest boot ignored: vm_quarantined=%d gpu_failed=%d. Shut the VM down; if gpu_failed=1 or it repeats, reload vgpu_rs or reboot the host\n",
+				       m->vm_id, m->teardown_quarantined ? 1 : 0,
+				       READ_ONCE(m->parent->pf_fatal_reset) ? 1 : 0);
+			}
 		}
 
 		if (READ_ONCE(m->queue_linked) && mdev_rpc_dispatch_allowed(m)) {

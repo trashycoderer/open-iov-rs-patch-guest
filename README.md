@@ -12,6 +12,12 @@ Built as part of the **[User & Agents](https://userandagents.org)** community �
 
 ---
 
+## Fork: guests can run other NVIDIA drivers (580, 575, 590)
+
+This is a fork of [`luke/open-iov-rs`](https://github.com/luke/open-iov-rs). It adds a translation layer so a guest can run a driver from the 570, 575, 580 or 590 branch while the host keeps its `570.144` firmware. Guests that already match the host firmware take the original path.
+
+**Status: experimental.** A `580.173.02` Linux guest on an RTX 3070 boots and runs `nvidia-smi` with working temperature and power readings. CUDA and Vulkan have not been reported yet. Setup, limits and how to report problems: [`docs/GUEST_DRIVER_VERSIONS.md`](docs/GUEST_DRIVER_VERSIONS.md). The hardware results, release links and verification counts below are upstream's and do not cover this layer.
+
 ## Help Us Test Your GPU ([`v0.8.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.0-alpha.2))
 
 > [!TIP]
@@ -148,7 +154,7 @@ Measured on bare-metal NVIDIA DGX Spark / MSI EdgeXpert (`10de:2e12`, Linux `7.0
 
 **Known limits**
 
-- Guest driver and firmware versions are pinned (`570.144` Linux / `572.83` WDDM on GA102 & GB202; `580.178.04` Linux ARM64 on GB10); other versions are not expected to work.
+- The host firmware version is pinned (`570.144`; `580.178.04` on GB10). Guests may run other drivers from the 570–590 branches through ABI translation, which is experimental (`nvidia-smi` on an RTX 3070 only); `595`–`619` are refused, and `620`+ gets only the native path's three command fix-ups (no hardware run recorded). See [`docs/GUEST_DRIVER_VERSIONS.md`](docs/GUEST_DRIVER_VERSIONS.md).
 - Host Linux kernel `>= 6.13` is required (`folio_add_pins()`).
 - Hosts with UEFI Secure Boot enabled require either disabling Secure Boot or signing `vgpu_rs.ko` with an enrolled MOK key.
 - No display output from guests (render and compute only; on GB10 headless desktops/games use VirtualGL `vglrun -d egl`).

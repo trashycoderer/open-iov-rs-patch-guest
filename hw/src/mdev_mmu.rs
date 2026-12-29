@@ -1530,6 +1530,11 @@ pub const fn vas_mirror_node_level_for_va_v3(va: u64, geom_level: u8) -> u8 {
 /// Translate a single leaf PTE (`4K`, `64K`, or `2M`) for a channel VAS,
 /// returning `(host_pte, need_split)`. Sets `*pin_failed = true` if a SYS
 /// backing pin failed so callers keep the table hash invalid and retryable.
+///
+/// A 64 KiB / 2 MiB VID leaf that overlaps a channel instance block is split, so
+/// only the 4 KiB instance block becomes `READ_ONLY`. R575+ guests write all of
+/// their framebuffer through one 2 MiB identity map (CeUtils virtual mode), and a
+/// `READ_ONLY` 2 MiB leaf would fault their writes next to an instance block.
 fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
     ops: &mut O,
     sl: VramSlice,
@@ -1543,8 +1548,14 @@ fn mirror_vas_leaf<F: GmmuFmt, O: VasMirrorOps>(
     match F::decode_leaf(gpte) {
         LeafTarget::Sparse => (F::SPARSE_PTE, false),
         LeafTarget::Invalid => (0, false),
-        LeafTarget::Vid(_) => {
+        LeafTarget::Vid(gpa) => {
             let nv = F::translate_vas_vid_leaf(sl, gpte, leaf_bytes, insts);
+            if nv != 0
+                && leaf_bytes > PAGE_4K
+                && overlaps_any_inst(gpa, leaf_bytes, insts, insts.len())
+            {
+                return (0, true);
+            }
             if nv != 0 {
                 *vid_cnt = vid_cnt.saturating_add(1);
             }
@@ -1832,7 +1843,8 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                         {
                             return None;
                         }
-                        if let LeafTarget::Sys(base_gpa) = F::decode_leaf(g_big) {
+                        let big_leaf = F::decode_leaf(g_big);
+                        if matches!(big_leaf, LeafTarget::Sys(_) | LeafTarget::Vid(_)) {
                             let mut split_pin_fail = false;
                             let mut j: usize = 0;
                             while j < 512 {
@@ -1852,7 +1864,22 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
                                     });
                                 if native_valid {
                                     ops.pt_write_host(synth_hdl, j, base_entry);
-                                } else {
+                                } else if matches!(big_leaf, LeafTarget::Vid(_)) {
+                                    let nv = u64::try_from(j)
+                                        .ok()
+                                        .and_then(|sub| F::synth_4k_from_large(g_big, sub))
+                                        .map_or(0, |sub_gp| {
+                                            F::translate_vas_vid_leaf(sl, sub_gp, PAGE_4K, insts)
+                                        });
+                                    if nv != 0 {
+                                        *vid_cnt = vid_cnt.saturating_add(1);
+                                    }
+                                    ops.pt_write_host(
+                                        synth_hdl,
+                                        j,
+                                        if nv != 0 { nv } else { base_entry },
+                                    );
+                                } else if let LeafTarget::Sys(base_gpa) = big_leaf {
                                     let pinned = u64::try_from(j)
                                         .ok()
                                         .and_then(|v| base_gpa.checked_add(v.wrapping_mul(PAGE_4K)))
@@ -2149,8 +2176,16 @@ fn mirror_pd0_fmt<F: GmmuFmt, O: VasMirrorOps>(
         }
 
         if slot_dirty {
-            ops.pt_write_host(node.hdl, idx_big, h_big);
-            ops.pt_write_host(node.hdl, idx_sml, h_sml);
+            // A valid 2 MiB leaf in the big half wins over the small half. Install the
+            // small table before clearing it (and restore it before dropping the small
+            // table) so a copy running through this slot never sees a hole.
+            if h_big == 0 {
+                ops.pt_write_host(node.hdl, idx_sml, h_sml);
+                ops.pt_write_host(node.hdl, idx_big, h_big);
+            } else {
+                ops.pt_write_host(node.hdl, idx_big, h_big);
+                ops.pt_write_host(node.hdl, idx_sml, h_sml);
+            }
         }
         i = i.saturating_add(1);
     }
@@ -2726,6 +2761,7 @@ mod tests {
         is_sys: bool,
         host_dma: u64,
         host_entries: Vec<u64>,
+        write_log: Vec<(usize, u64)>,
         dirty: bool,
         child_dirty: bool,
         has_sys_desc: bool,
@@ -2761,6 +2797,7 @@ mod tests {
                     is_sys,
                     host_dma: 0x5_0000_0000u64 + (i as u64) * PAGE_4K,
                     host_entries,
+                    write_log: Vec::new(),
                     dirty: true,
                     child_dirty: false,
                     has_sys_desc: false,
@@ -2805,6 +2842,7 @@ mod tests {
         fn pt_write_host(&mut self, hdl: u64, idx: usize, val: u64) {
             let ni = (hdl as usize).saturating_sub(1);
             self.pool[ni].host_entries[idx] = val;
+            self.pool[ni].write_log.push((idx, val));
         }
         fn pt_finish(
             &mut self,
@@ -3146,6 +3184,113 @@ mod tests {
         assert_eq!(h_sys & 0x000f_ffff_ffff_f000u64, 0x8_0000_0000u64 + 0x0010_0000u64);
 
         assert_eq!(backend.pool[pt_idx].host_entries[2], 0, "PEER leaf MUST be refused");
+    }
+
+    /// R580 CeUtils maps all of FB with 2 MiB pages and writes at FB 0x7fe8_0000 while
+    /// a channel instance block sits in the same 2 MiB page (seen on an RTX 3070 as
+    /// `FAULT_RO_VIOLATION ACCESS_TYPE_VIRT_WRITE`). Only the instance block may be RO.
+    #[test]
+    fn vas_mirror_splits_large_vid_leaves_around_inst_base() {
+        const RO: u64 = 1 << 6;
+        let sl = VramSlice {
+            base: 0x8220_0000,
+            size: 0x8000_0000, // 2 GiB
+        };
+        let fb_2m = 0x7fe0_0000u64;
+        let inst = 0x7fe8_1000u64;
+        let other_inst = 0x0030_3000u64;
+        let fb_dir = |pa: u64| ((pa >> 12) << 8) | 0x2u64;
+        let fb_leaf = |pa: u64| ((pa >> 12) << 8) | 0x1u64;
+        let host_pa = |pte: u64| ((pte >> 8) & 0x01ff_ffffu64) << 12;
+
+        let mut backend = RecVasBackend {
+            guest_pages: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            pool: Vec::new(),
+        };
+        let mut pd2 = alloc::vec![0u64; 512];
+        pd2[4] = fb_dir(0x2000);
+        let mut pd1 = alloc::vec![0u64; 512];
+        pd1[0] = fb_dir(0x3000);
+        let mut pd0 = alloc::vec![0u64; 512];
+        pd0[0] = fb_leaf(fb_2m); // 2 MiB leaf with an instance block inside
+        pd0[2] = fb_leaf(fb_2m - WIN_2M); // 2 MiB leaf without one
+        pd0[4] = ((0x4000u64 >> 8) << 4) | 0x2u64; // PT_BIG
+        let mut pt_big = alloc::vec![0u64; 512];
+        pt_big[0] = fb_leaf(0x0030_0000); // 64 KiB leaf with an instance block inside
+        pt_big[1] = fb_leaf(0x0031_0000);
+        backend.guest_pages.insert((0x1000, false), pd2);
+        backend.guest_pages.insert((0x2000, false), pd1);
+        backend.guest_pages.insert((0x3000, false), pd0);
+        backend.guest_pages.insert((0x4000, false), pt_big);
+
+        let g_pd3 = [fb_dir(0x1000), 0, 0, 0];
+        let mut scratch = VasMirrorScratch {
+            g_pd3: [0; 512],
+            g_pd2: [0; 512],
+            g_pd1: [0; 512],
+            g_pd0: [0; 512],
+            g_sml: [0; 512],
+            g_big: [0; 32],
+            tmp_big: [0; 32],
+        };
+        // What the kernel module does to a table whose leaves cover the instance block.
+        let touch = |b: &mut RecVasBackend| {
+            for n in &mut b.pool {
+                n.dirty = true;
+                n.child_dirty = true;
+                n.hash_valid = false;
+                n.write_log.clear();
+            }
+        };
+
+        // 1. No channel yet: the 2 MiB leaf stays whole and writable.
+        let r = vas_mirror_pd3_v1(&mut backend, sl, 0x0800, false, &g_pd3, &[], &mut scratch);
+        assert!(r.ok);
+        let pd0_i = backend.nodes[&(0x3000, false, 0)];
+        let whole = backend.pool[pd0_i].host_entries[0];
+        assert_eq!(whole & 1, 1);
+        assert_eq!(whole & RO, 0);
+        assert_eq!(host_pa(whole), sl.base + fb_2m);
+
+        // 2. Channels appear: only their own 4 KiB pages turn READ_ONLY.
+        touch(&mut backend);
+        let insts = [inst, other_inst];
+        let r = vas_mirror_pd3_v1(&mut backend, sl, 0x0800, false, &g_pd3, &insts, &mut scratch);
+        assert!(r.ok);
+        assert_eq!(backend.pool[pd0_i].host_entries[0], 0, "2 MiB leaf must be split");
+        let clean = backend.pool[pd0_i].host_entries[2];
+        assert_eq!(clean & (RO | 1), 1, "2 MiB leaf without an instance block stays whole");
+        let log = &backend.pool[pd0_i].write_log;
+        let sml_at = log.iter().position(|&(i, v)| i == 1 && v != 0).unwrap();
+        let big_at = log.iter().position(|&(i, v)| i == 0 && v == 0).unwrap();
+        assert!(sml_at < big_at, "small table must be installed before the leaf is cleared");
+
+        let synth = &backend.pool[backend.nodes[&(0x3000 + 1, false, 4)]];
+        assert_eq!(backend.pool[pd0_i].host_entries[1], encode_sys_pde4k(0, synth.host_dma));
+        for (j, &e) in synth.host_entries.iter().enumerate() {
+            let pa = fb_2m + (j as u64) * PAGE_4K;
+            assert_eq!(e & 1, 1);
+            assert_eq!(host_pa(e), sl.base + pa);
+            assert_eq!(e & RO != 0, pa == inst, "wrong protection at FB {pa:#x}");
+        }
+        assert_eq!(synth.host_entries[0x80] & RO, 0, "faulting address FB 0x7fe80000");
+
+        let from_big = &backend.pool[backend.nodes[&(0x3000 + 2 * 16 + 1, false, 4)]];
+        assert_eq!(backend.pool[pd0_i].host_entries[4], 0);
+        for (j, &e) in from_big.host_entries.iter().take(32).enumerate() {
+            let pa = 0x0030_0000 + (j as u64) * PAGE_4K;
+            assert_eq!(host_pa(e), sl.base + pa);
+            assert_eq!(e & RO != 0, pa == other_inst, "wrong protection at FB {pa:#x}");
+        }
+
+        // 3. Channels freed: the leaf becomes whole and writable again, without a hole.
+        touch(&mut backend);
+        let r = vas_mirror_pd3_v1(&mut backend, sl, 0x0800, false, &g_pd3, &[], &mut scratch);
+        assert!(r.ok);
+        assert_eq!(backend.pool[pd0_i].host_entries[0], whole);
+        let log = &backend.pool[pd0_i].write_log;
+        assert_eq!(log.iter().find(|&&(i, _)| i < 2), Some(&(0usize, whole)));
     }
 
     #[test]
