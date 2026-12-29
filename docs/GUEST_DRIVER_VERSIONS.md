@@ -7,7 +7,7 @@ guest installs its own driver from one of the supported branches.
 | Guest driver | Status |
 | :--- | :--- |
 | Same as host firmware (`570.144`, Windows `572.83`; `580.178.04` on GB10) | Native path, unchanged |
-| Linux `570.86.15` – `590.48.01` (branches 570, 575, 580, 590) | Translated. Unit-tested against tables for 61 published releases. On an RTX 3070, `580.173.02` runs `nvidia-smi` with working temperature and power readings. Ollama runs with `580.196.11`. Other CUDA programs and Vulkan are **not yet reported** |
+| Linux `570.86.15` – `590.48.01` (branches 570, 575, 580, 590) | Translated. Unit-tested against tables for 61 published releases. On an RTX 3070, `580.173.02` runs `nvidia-smi` with working temperature and power readings. `580.196.11` passes `scripts/guest-gpu-test.sh` for CUDA, OpenGL, Vulkan, NVENC and NVDEC. CUDA managed memory does **not** work: the host delivers no GPU page faults to guests, and prefetching it can stop CUDA until the guest reboots |
 | Windows 571–594 | Uses the closest Linux release's ABI. **Untested**, except `572.83` |
 | `595` – `619` | Refused: NVIDIA changed the RPC queue format |
 | `620` and newer (such as Windows `621.47`) | Not translated by the tables. Runs on the native path, where upstream resizes three known commands. Upstream suggests `621.47` Linux guests, but records **no hardware run**; refused on GB10 |

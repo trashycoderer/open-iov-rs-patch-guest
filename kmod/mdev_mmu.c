@@ -1511,6 +1511,16 @@ int mdev_ramin_vram_update_pdbs(struct vgpu_rs_mdev *m, u64 inst_base,
 	return 0;
 }
 
+/* True if a NV_RAMIN_PAGE_DIR_BASE value names a page directory. Offset 0 of the
+ * guest's VRAM is a valid location: RM hands it to the first root it allocates
+ * there. Only USE_VER2_PT_FORMAT (bit 10) tells that apart from an unset PDB. */
+static bool mdev_pdb_is_set(const struct vgpu_rs_mdev *m, u32 pdb_lo, u32 pdb_hi)
+{
+	if (pdb_hi || (pdb_lo & ~0xfffu))
+		return true;
+	return (pdb_lo & 3u) == 0u && (pdb_lo & BIT(10)) && !mdev_is_zero_fb(m);
+}
+
 static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 			      u64 pre_mirrored_pa, bool pre_mirrored_sys,
 			      u64 pre_mirrored_pd3_dma, u64 pre_mirror_gen,
@@ -1620,8 +1630,10 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		    (raw_hi != pdb_hi || ((raw_lo ^ pdb_lo) & ~0xfffu)))
 			pr_info_ratelimited("vgpu_rs[vm%u]: ho=0x%x ignoring stale guest PDB %08x:%08x, using GSP's %08x:%08x\n",
 					    m->vm_id, ch->ho, raw_hi, raw_lo, pdb_hi, pdb_lo);
-		/* Do not cache a PDB without an address: a later sync must look again. */
-		if (!pdb_hi && !(pdb_lo & ~0xfffu)) {
+		/* Do not cache an unset PDB: a later sync must look again. For a shadowed
+		 * channel, offset 0 counts only if GSP named it, not from leftover bytes. */
+		if (!mdev_pdb_is_set(m, pdb_lo, pdb_hi) ||
+		    (ch->shadow && !gsp_resolved && !pdb_hi && !(pdb_lo & ~0xfffu))) {
 			if (pdb_lo)
 				pr_warn_ratelimited("vgpu_rs[vm%u]: ho=0x%x has no usable PDB yet (%08x)\n",
 						    m->vm_id, ch->ho, pdb_lo);
@@ -1643,7 +1655,7 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		return -EINVAL;
 	pdb_sys = (target >= 2u);
 	pdb_pa = ((u64)pdb_hi << 32) | (u64)(pdb_lo & ~0xfffu);
-	if (!pdb_pa)
+	if (!mdev_pdb_is_set(m, pdb_lo, pdb_hi))
 		return 0;
 	if (pdb_sys) {
 		u64 orig_pa = 0;
@@ -2420,7 +2432,7 @@ int mdev_chan_gmmu_walk(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		}
 		pdb_sys = (target >= 2u);
 		pdb_pa = ((u64)pdb[1] << 32) | (u64)(pdb[0] & ~0xfffu);
-		if (!pdb_pa) {
+		if (!mdev_pdb_is_set(m, pdb[0], pdb[1])) {
 			if ((u32)atomic_read(&m->va_tlb_gen) != gen)
 				continue;
 			return -ENOENT;
@@ -2528,7 +2540,7 @@ void mdev_mark_va_path_dirty(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch,
 		return;
 	pdb_sys = (target >= 2u);
 	pdb_pa = ((u64)pdb[1] << 32) | (u64)(pdb[0] & ~0xfffu);
-	if (!pdb_pa)
+	if (!mdev_pdb_is_set(m, pdb[0], pdb[1]))
 		return;
 	if (pdb_sys) {
 		u64 orig_pa = 0;
