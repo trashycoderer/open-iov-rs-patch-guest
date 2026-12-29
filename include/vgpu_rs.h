@@ -867,7 +867,9 @@ struct vgpu_bar1_mirror_stats {
 };
 
 struct vgpu_bar1_scratch;
-size_t  vgpu_bar1_scratch_size(void);
+size_t   vgpu_bar1_scratch_size(void);
+int32_t  vgpu_bar1_scratch_set_hash_key_v1(struct vgpu_bar1_scratch *scratch, uint64_t k0, uint64_t k1);
+uint64_t vgpu_siphash24_u64s_v1(uint64_t k0, uint64_t k1, uint64_t domain, const uint64_t *entries, size_t count);
 int32_t vgpu_bar1_mirror_pd0_v1(
     const struct vgpu_bar1_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
@@ -888,6 +890,8 @@ struct vgpu_vas_pt_info {
     uint32_t gcopy_valid;
     uint32_t hash_valid;
     int32_t  reserved_slot;
+    uint32_t reserved_slot_host_owned;
+    uint32_t pad;
     uint64_t last_hash;
 };
 
@@ -920,6 +924,7 @@ struct vgpu_vas_mirror_result {
 
 struct vgpu_vas_scratch;
 size_t   vgpu_vas_scratch_size(void);
+int32_t  vgpu_vas_scratch_set_hash_key_v1(struct vgpu_vas_scratch *scratch, uint64_t k0, uint64_t k1);
 int32_t  vgpu_vas_mirror_pd3_v1(
     const struct vgpu_vas_mirror_ops *ops,
     uint64_t slice_base, uint64_t slice_size,
@@ -1678,6 +1683,21 @@ int32_t  vgpu_boot_teardown_tu102(
     size_t                                 unload_len,
     const struct vgpu_tu102_direct_params *unload_params
 );
+
+/* -------------------------------------------------------------------------
+ * Opt-in Host Video Output (Option D) Verus-verified isolation exports
+ * ------------------------------------------------------------------------- */
+#define VGPU_HV_VM_ID               0xffff0001u
+#define VGPU_HV_BAR0_SHADOW_RAM     0u
+#define VGPU_HV_BAR0_DIRECT_DISPLAY 1u
+#define VGPU_HV_BAR0_TRAPPED_KMMIO  2u
+#define VGPU_HV_BAR0_OUT_OF_BOUNDS  3u
+
+uint32_t vgpu_host_video_classify_bar0_page_v1(uint32_t offset, uint32_t bar0_size, uint32_t is_v3);
+uint32_t vgpu_host_video_needs_4k_guard_v1(uint32_t offset);
+uint64_t vgpu_host_video_validate_vram_v1(uint64_t req_bytes, uint64_t usable_bytes);
+int32_t  vgpu_host_video_relocate_fb_v1(uint64_t slice_base, uint64_t slice_size, uint64_t rel_off, uint64_t len, uint64_t *out_phys);
+uint32_t vgpu_host_video_allow_disp_rpc_v1(uint32_t is_ctrl, uint32_t id);
 
 #ifdef __cplusplus
 }

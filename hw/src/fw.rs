@@ -1376,3 +1376,247 @@ pub fn encode_sb_cmd() -> [u8; 24] {
     let _ = wr_u32(&mut out, 20, FWSEC_READ_VBIOS_FLAGS);
     out
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
+mod tests {
+    use super::*;
+
+    fn put_u16(buf: &mut [u8], off: usize, val: u16) {
+        buf[off..off + 2].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_u32(buf: &mut [u8], off: usize, val: u32) {
+        buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut [u8], off: usize, val: u64) {
+        buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+
+    #[test]
+    fn elf_gsp_sections_valid_and_negative() {
+        let shstrtab = b"\0.shstrtab\0.fwimage\0.fwsignature_ga10x\0";
+        let shoff: usize = 0x100;
+        let shstr_off: usize = 0x300;
+        let fwimg_off: usize = 0x400;
+        let fwimg_sz: usize = 0x200;
+        let fwsig_off: usize = 0x600;
+        let fwsig_sz: usize = GSP_SIGNATURE_SIZE;
+        let mut elf = [0u8; 0x600 + GSP_SIGNATURE_SIZE];
+
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELF_CLASS_64;
+        elf[5] = ELF_DATA_LSB;
+        put_u16(&mut elf, 18, ELF_MACHINE_RISCV);
+        put_u64(&mut elf, 40, shoff as u64);
+        put_u16(&mut elf, 58, 64);
+        put_u16(&mut elf, 60, 4);
+        put_u16(&mut elf, 62, 1);
+
+        elf[shstr_off..shstr_off + shstrtab.len()].copy_from_slice(shstrtab);
+        let s1 = shoff + 64;
+        put_u32(&mut elf, s1, 1);
+        put_u64(&mut elf, s1 + 24, shstr_off as u64);
+        put_u64(&mut elf, s1 + 32, shstrtab.len() as u64);
+        let s2 = shoff + 128;
+        put_u32(&mut elf, s2, 11);
+        put_u64(&mut elf, s2 + 24, fwimg_off as u64);
+        put_u64(&mut elf, s2 + 32, fwimg_sz as u64);
+        let s3 = shoff + 192;
+        put_u32(&mut elf, s3, 20);
+        put_u64(&mut elf, s3 + 24, fwsig_off as u64);
+        put_u64(&mut elf, s3 + 32, fwsig_sz as u64);
+
+        let sec = parse_elf_gsp_sections(&elf).expect("valid synthetic ELF must parse");
+        assert_eq!(sec.fwimage_off, fwimg_off as u64);
+        assert_eq!(sec.fwimage_size, fwimg_sz as u64);
+        assert_eq!(sec.sig_off, fwsig_off as u64);
+        assert_eq!(sec.sig_size, fwsig_sz as u64);
+
+        let mut bad_magic = elf;
+        bad_magic[0] = 0;
+        assert_eq!(parse_elf_gsp_sections(&bad_magic), Err(HwError::BadProtocol));
+        assert_eq!(parse_elf_gsp_sections(&elf[..32]), Err(HwError::BadProtocol));
+        assert_eq!(
+            parse_elf_gsp_sections_for_sig(&elf, b".fwsignature_nonexistent"),
+            Err(HwError::BadProtocol)
+        );
+    }
+
+    #[test]
+    fn nvfw_booter_parse_and_stage_valid_and_negative() {
+        let mut blob = [0u8; 0x800];
+        put_u32(&mut blob, 0, HSFW_NVFW_MAGIC);
+        put_u32(&mut blob, 12, 0x20);
+        put_u32(&mut blob, 16, 0x400);
+        put_u32(&mut blob, 20, 0x400);
+
+        put_u32(&mut blob, 0x20, 0x100);
+        put_u32(&mut blob, 0x24, 768);
+        put_u32(&mut blob, 0x28, 0x50);
+        put_u32(&mut blob, 0x2c, 0x54);
+        put_u32(&mut blob, 0x30, 0x60);
+        put_u32(&mut blob, 0x34, 12);
+        put_u32(&mut blob, 0x38, 0x58);
+        put_u32(&mut blob, 0x3c, 0x70);
+        put_u32(&mut blob, 0x40, 28);
+
+        put_u32(&mut blob, 0x50, 0x200);
+        put_u32(&mut blob, 0x54, 0);
+        put_u32(&mut blob, 0x58, 2);
+
+        put_u32(&mut blob, 0x60, 1);
+        put_u32(&mut blob, 0x64, 0x20);
+        put_u32(&mut blob, 0x68, 3);
+
+        put_u32(&mut blob, 0x70, 0);
+        put_u32(&mut blob, 0x74, 0x100);
+        put_u32(&mut blob, 0x78, 0x100);
+        put_u32(&mut blob, 0x7c, 0x300);
+        put_u32(&mut blob, 0x80, 1);
+        put_u32(&mut blob, 0x84, 0x100);
+        put_u32(&mut blob, 0x88, 0x100);
+
+        blob[0x100..0x280].fill(0xaa);
+        blob[0x280..0x400].fill(0xbb);
+        blob[0x400..0x800].fill(0x11);
+
+        let b = parse_nvfw_booter(&blob).expect("valid synthetic booter");
+        assert_eq!(b.num_sigs, 2);
+        assert_eq!(b.sig_size, HSFW_RSA3K_SIG_SIZE);
+        assert_eq!(booter_sig_index(1, 0), Ok(0));
+        assert_eq!(booter_sig_index(2, 0), Ok(1));
+        assert_eq!(booter_sig_index(2, 1), Ok(0));
+        assert_eq!(booter_sig_index(2, 2), Err(HwError::UnsupportedHardware));
+        assert_eq!(booter_sig_index(0, 0), Err(HwError::InvalidParam));
+
+        let mut dst = [0u8; 0x500];
+        let (brom, idx) = build_nvfw_booter_image(&blob, &b, 1, &mut dst).expect("stage booter");
+        assert_eq!(idx, 0);
+        assert_eq!(brom.engine_id_mask, 0x20);
+        assert_eq!(brom.ucode_id, 3);
+        assert!(dst[0x200..0x380].iter().all(|&x| x == 0xaa));
+        assert!(dst[0x400..0x500].iter().all(|&x| x == 0));
+
+        let mut small = [0u8; 0x100];
+        assert_eq!(build_nvfw_booter_image(&blob, &b, 1, &mut small), Err(HwError::BufferTooSmall));
+        let mut bad = blob;
+        put_u32(&mut bad, 0x54, 1);
+        assert_eq!(parse_nvfw_booter(&bad), Err(HwError::BadProtocol));
+        put_u32(&mut bad, 0, 0xdead_beef);
+        assert_eq!(parse_nvfw_booter(&bad), Err(HwError::BadProtocol));
+    }
+
+    #[test]
+    fn riscv_bootloader_parse_valid_and_negative() {
+        let mut blob = [0u8; 0x300];
+        put_u32(&mut blob, 0, HSFW_NVFW_MAGIC);
+        put_u32(&mut blob, 12, 0x20);
+        put_u32(&mut blob, 16, 0x100);
+        put_u32(&mut blob, 20, 0x200);
+
+        put_u32(&mut blob, 0x20, 5);
+        put_u32(&mut blob, 0x20 + 4, 0x00);
+        put_u32(&mut blob, 0x20 + 8, 0x40);
+        put_u32(&mut blob, 0x20 + 28, 0x570);
+        put_u32(&mut blob, 0x20 + 32, 0x40);
+        put_u32(&mut blob, 0x20 + 36, 0x40);
+        put_u32(&mut blob, 0x20 + 40, 0x80);
+        put_u32(&mut blob, 0x20 + 44, 0x40);
+        put_u32(&mut blob, 0x20 + 48, 0xc0);
+        put_u32(&mut blob, 0x20 + 52, 0x40);
+        put_u32(&mut blob, 0x20 + 56, 1);
+
+        let d = parse_riscv_bootloader(&blob).expect("valid bootloader");
+        assert_eq!(d.version, 5);
+        assert_eq!(d.app_version, 0x570);
+        assert_eq!(d.image_off, 0x100);
+        assert_eq!(d.image_size, 0x200);
+
+        let mut bad_ver = blob;
+        put_u32(&mut bad_ver, 0x20, 3);
+        assert_eq!(parse_riscv_bootloader(&bad_ver), Err(HwError::BadProtocol));
+        let mut oob = blob;
+        put_u32(&mut oob, 0x20 + 48, 0x1f0);
+        assert_eq!(parse_riscv_bootloader(&oob), Err(HwError::BadProtocol));
+    }
+
+    #[test]
+    fn fwsec_v3_parse_stage_patch_and_cmd_encoders() {
+        const DESC_OFF: usize = 0x40;
+        const DESC_SIZE: u32 = HSFW_FWSEC_DESC_V3_SIZE + HSFW_RSA3K_SIG_SIZE;
+        const IMG_OFF: usize = DESC_OFF + DESC_SIZE as usize;
+        const IMEM_SZ: u32 = 0x100;
+        const DMEM_SZ: u32 = 0x400;
+        const STORED_SZ: u32 = IMEM_SZ + DMEM_SZ;
+        let mut rom = [0u8; IMG_OFF + STORED_SZ as usize];
+
+        let vdesc = 1u32 | (FWSEC_DESC_V3 << 8) | (DESC_SIZE << 16);
+        put_u32(&mut rom, DESC_OFF, vdesc);
+        put_u32(&mut rom, DESC_OFF + 4, STORED_SZ);
+        put_u32(&mut rom, DESC_OFF + 8, 0x200);
+        put_u32(&mut rom, DESC_OFF + 12, 0x20);
+        put_u32(&mut rom, DESC_OFF + 16, 0);
+        put_u32(&mut rom, DESC_OFF + 20, IMEM_SZ);
+        put_u32(&mut rom, DESC_OFF + 24, 0x1000);
+        put_u32(&mut rom, DESC_OFF + 28, 0);
+        put_u32(&mut rom, DESC_OFF + 32, DMEM_SZ);
+        put_u16(&mut rom, DESC_OFF + 36, 0x0400);
+        rom[DESC_OFF + 38] = 5;
+        rom[DESC_OFF + 39] = 1;
+        put_u16(&mut rom, DESC_OFF + 40, 1u16 << 2);
+
+        let sig_off = DESC_OFF + HSFW_FWSEC_DESC_V3_SIZE as usize;
+        rom[sig_off..sig_off + HSFW_RSA3K_SIG_SIZE as usize].fill(0x5a);
+
+        let dmem_in_rom = IMG_OFF + IMEM_SZ as usize;
+        rom[dmem_in_rom + 0x20 + 3] = 2;
+        put_u32(&mut rom, dmem_in_rom + 0x20 + 4, FWSEC_IFACE_ID_DMEMMAPPER);
+        put_u32(&mut rom, dmem_in_rom + 0x20 + 8, 0x80);
+        put_u32(&mut rom, dmem_in_rom + 0x80 + 8, 0x100);
+        put_u32(&mut rom, dmem_in_rom + 0x80 + 12, 0x80);
+
+        let desc = parse_fwsec_v3_desc(&rom, 0x40u32, FWSEC_APP_ID_PROD, 0)
+            .expect("valid FWSEC V3 desc");
+        assert_eq!(desc.image_size, STORED_SZ);
+        assert_eq!(fwsec_v3_sig_offset(1u16 << 2, 2, HSFW_RSA3K_SIG_SIZE, HSFW_RSA3K_SIG_SIZE), Ok(0));
+        assert_eq!(
+            fwsec_v3_sig_offset(1u16 << 2, 1, HSFW_RSA3K_SIG_SIZE, HSFW_RSA3K_SIG_SIZE),
+            Err(HwError::UnsupportedHardware)
+        );
+        assert_eq!(
+            fwsec_v3_sig_offset(1u16 << 2, 16, HSFW_RSA3K_SIG_SIZE, HSFW_RSA3K_SIG_SIZE),
+            Err(HwError::UnsupportedHardware)
+        );
+
+        let mut staged = [0u8; STORED_SZ as usize];
+        let (brom, sig_rel) = stage_fwsec_v3_image(&rom, &desc, 2, &mut staged).expect("stage fwsec");
+        assert_eq!(sig_rel, 0);
+        assert_eq!(brom.sig_dmem_addr, 0x200);
+        assert!(staged[0x300..0x480].iter().all(|&b| b == 0x5a));
+
+        let frts = encode_frts_cmd(0x0010_0000);
+        assert_eq!(rd_u32(&frts, 0), Some(1));
+        assert_eq!(rd_u32(&frts, 32), Some(0x100));
+        let sb = encode_sb_cmd();
+        assert_eq!(&frts[0..24], &sb[..]);
+
+        let cmd_off = patch_fwsec_dmem_cmd(&mut staged, &desc, 0x15, &frts).expect("patch dmem");
+        assert_eq!(cmd_off, 0x100);
+        assert_eq!(rd_u32(&staged, 0x100 + 0x80 + 44), Some(0x15));
+        assert_eq!(&staged[0x200..0x200 + 48], &frts[..]);
+
+        let huge = [0u8; 0x100];
+        assert_eq!(
+            patch_fwsec_dmem_cmd(&mut staged, &desc, 0x15, &huge),
+            Err(HwError::BufferTooSmall)
+        );
+    }
+}

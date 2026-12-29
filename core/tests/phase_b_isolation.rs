@@ -625,3 +625,49 @@ fn host_ce_scrubber_upg_255_and_chids_2040_2047_are_disjoint_from_all_16_vms() {
         }
     }
 }
+
+#[test]
+fn rpc_privileged_controls_and_alloc_classes_denied_without_false_positives() {
+    use vgpu_core::allowlist::{Action, classify_internal_ctrl};
+    use vgpu_core::rpc_med::{
+        AllocClassKind, CtrlLocalAction, classify_alloc_class, classify_ctrl_local,
+    };
+
+    // Verified OpenRM privileged controls MUST be denied both locally and on hInternalClient.
+    for cmd in [
+        0x208f_0101u32,
+        0x402c_0101,
+        0x2081_0101,
+        0x2082_0101,
+        0x2080_0122, // EXEC_REG_OPS
+        0x2080_0178, // EXEC_REG_OPS_VGPU
+        0x2080_019d, // EXEC_REG_OPS_NOPTRS
+        0x2080_0a74, // INTERNAL_DEFERRED_API_V2
+        0x2080_0a42, // INTERNAL_GPU_EXEC_REG_OPS
+        0x0080_1802, // DMA_FILL_PTE_MEM
+        0x0080_180a, // DMA_SET_PTE_INFO
+        0x0080_180f, // DMA_UPDATE_PDE_2
+        0x0080_1810, // DMA_ENABLE_PRIVILEGED_RANGE
+        0x2080_110a, // FIFO_RUNLIST_SET_SCHED_POLICY
+        0x2080_1117, // FIFO_SET_CHANNEL_PROPERTIES
+        0x2080_1118, // FIFO_UPDATE_CHANNEL_INFO
+        0x2080_111a, // FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+        0x2080_111b, // FIFO_DISABLE_USERMODE_CHANNELS
+        0x2080_2204, // RC_READ_VIRTUAL_MEM
+    ] {
+        assert_eq!(classify_ctrl_local(cmd), CtrlLocalAction::PrivilegedDenied, "cmd=0x{cmd:08x}");
+        assert_eq!(classify_internal_ctrl(cmd), Action::Deny, "internal cmd=0x{cmd:08x}");
+    }
+
+    // Legitimate Linux CUDA / Win11 queries MUST NOT be falsely denied!
+    assert_eq!(classify_ctrl_local(0x2080_110b), CtrlLocalAction::Forward);
+    assert_eq!(classify_ctrl_local(0x0080_1809), CtrlLocalAction::Forward);
+
+    // Verified privileged allocation classes MUST be DeniedPrivileged (never Other).
+    for cls in [0x00c2u32, 0x0071, 0x208f, 0x402c, 0x2082] {
+        assert_eq!(classify_alloc_class(cls), AllocClassKind::DeniedPrivileged, "cls=0x{cls:04x}");
+    }
+    // Host-display rejection & ReturnClient (0xc574) invariants preserved.
+    assert_eq!(classify_alloc_class(0x0073), AllocClassKind::DisplaylessReject);
+    assert_eq!(classify_alloc_class(0xc574), AllocClassKind::ReturnClient);
+}

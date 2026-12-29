@@ -49,6 +49,7 @@ pub mod gmmu;
 pub mod gmmu_v3;
 pub mod gmmu_ga102;
 pub mod handles;
+pub mod host_video;
 pub mod kind;
 pub mod leaf;
 pub mod range;

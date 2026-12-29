@@ -2353,6 +2353,8 @@ unsafe extern "C" fn kani_vas_acquire(
                 gcopy_valid: 0,
                 hash_valid: 0,
                 reserved_slot: -1,
+                reserved_slot_host_owned: 0,
+                pad: 0,
                 last_hash: 0,
             },
         );
@@ -2693,5 +2695,70 @@ fn prove_fbheap_ffi_release_slice() {
         assert_eq!(vgpu_fbheap_release_slice(hp, &sh, 1), VGPU_OK);
         assert_eq!(vgpu_fbheap_in_slice(hp, &sh, sh.base, 4096), 0);
         assert_eq!(vgpu_fbheap_avail_slices_v1(hp, 2 * BLOCK_SIZE), 1);
+    }
+}
+
+#[kani::proof]
+fn prove_host_video_bar0_and_rpc_ffi() {
+    let off: u32 = kani::any();
+    let bar0_sz: u32 = kani::any();
+    let is_v3: u32 = kani::any();
+    let kind = crate::tcb_ffi::vgpu_host_video_classify_bar0_page_v1(off, bar0_sz, is_v3);
+    assert!(kind <= crate::tcb_ffi::VGPU_HV_BAR0_OUT_OF_BOUNDS);
+    if kind == crate::tcb_ffi::VGPU_HV_BAR0_DIRECT_DISPLAY {
+        assert!(off >= vgpu_core::host_video::HOST_VIDEO_PDISP_BASE);
+        assert!(off < vgpu_core::host_video::HOST_VIDEO_PDISP_END);
+        assert_eq!(crate::tcb_ffi::vgpu_host_video_needs_4k_guard_v1(off), 1);
+    }
+
+    let is_ctrl: u32 = kani::any();
+    let id: u32 = kani::any();
+    let allow = crate::tcb_ffi::vgpu_host_video_allow_disp_rpc_v1(is_ctrl, id);
+    assert!(allow <= 1);
+    if is_ctrl == 0 && allow == 1 {
+        assert_eq!(
+            vgpu_core::allowlist::classify_alloc_class(id),
+            vgpu_core::allowlist::Action::Deny
+        );
+    }
+    if is_ctrl != 0 && allow == 1 {
+        assert_ne!(id >> 16, 0x2080u32);
+    }
+}
+
+#[kani::proof]
+fn prove_host_video_vram_and_relocate_ffi() {
+    let req: u64 = kani::any();
+    let usable: u64 = kani::any();
+    let v = crate::tcb_ffi::vgpu_host_video_validate_vram_v1(req, usable);
+    if v != 0 {
+        assert_eq!(v, req);
+        assert!(v >= vgpu_core::host_video::HOST_VIDEO_MIN_VRAM_BYTES);
+        assert_eq!(v & vgpu_core::types::WIN_2M_MASK, 0);
+        assert!(v <= usable);
+        assert!(v <= vgpu_core::types::FB_MAX_ADDR);
+    }
+
+    let base: u64 = kani::any();
+    let size: u64 = kani::any();
+    let rel_off: u64 = kani::any();
+    let len: u64 = kani::any();
+    unsafe {
+        assert_eq!(
+            crate::tcb_ffi::vgpu_host_video_relocate_fb_v1(base, size, rel_off, len, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        let mut phys = 0u64;
+        let rc = crate::tcb_ffi::vgpu_host_video_relocate_fb_v1(base, size, rel_off, len, &mut phys);
+        if rc == VGPU_OK {
+            assert!(len > 0);
+            assert!(phys >= base);
+            assert!(phys - base == rel_off);
+            assert!(rel_off <= size);
+            assert!(len <= size - rel_off);
+            assert!(phys <= vgpu_core::types::FB_MAX_ADDR - len);
+        } else {
+            assert_eq!(rc, VGPU_ERR_INVAL);
+        }
     }
 }

@@ -1511,3 +1511,277 @@ fn guest_abi_translation_ffi_round_trip() {
     };
     assert_eq!(rc, VGPU_ERR_INVAL);
 }
+
+#[test]
+fn ffi_host_video_optin_isolation_exports() {
+    use vgpu_ffi::{
+        VGPU_HV_BAR0_DIRECT_DISPLAY, VGPU_HV_BAR0_OUT_OF_BOUNDS, VGPU_HV_BAR0_SHADOW_RAM,
+        VGPU_HV_BAR0_TRAPPED_KMMIO, vgpu_host_video_allow_disp_rpc_v1,
+        vgpu_host_video_classify_bar0_page_v1, vgpu_host_video_needs_4k_guard_v1,
+        vgpu_host_video_relocate_fb_v1, vgpu_host_video_validate_vram_v1,
+    };
+
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0061_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_DIRECT_DISPLAY
+    );
+    assert_eq!(vgpu_host_video_needs_4k_guard_v1(0x0061_0000), 1);
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0070_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_SHADOW_RAM
+    );
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0011_0100, 0x0100_0000, 0),
+        VGPU_HV_BAR0_TRAPPED_KMMIO
+    );
+    assert_eq!(
+        vgpu_host_video_classify_bar0_page_v1(0x0100_0000, 0x0100_0000, 0),
+        VGPU_HV_BAR0_OUT_OF_BOUNDS
+    );
+
+    assert_eq!(vgpu_host_video_validate_vram_v1(32 << 20, 512 << 20), 0);
+    assert_eq!(vgpu_host_video_validate_vram_v1(256 << 20, 512 << 20), 256 << 20);
+
+    let mut phys = 0u64;
+    unsafe {
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 0x1000, 0x2000, ptr::null_mut()),
+            VGPU_ERR_INVAL
+        );
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 0x1000, 0x2000, &raw mut phys),
+            VGPU_OK
+        );
+        assert_eq!(phys, 0x0600_1000);
+        assert_eq!(
+            vgpu_host_video_relocate_fb_v1(0x0600_0000, 256 << 20, 256 << 20, 0x1000, &raw mut phys),
+            VGPU_ERR_INVAL
+        );
+    }
+
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0x0073), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0xc770), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(0, 0x2080), 0);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(1, 0x0073_0101), 1);
+    assert_eq!(vgpu_host_video_allow_disp_rpc_v1(1, 0x2080_1001), 0);
+}
+
+#[test]
+fn ffi_guest_bar0_maps_rpc_release_submit_fence_and_bar1_smoke() {
+    use vgpu_ffi::{
+        VGPU_ERR_NOT_FOUND, VGPU_ERR_QUARANTINE, VGPU_FENCE_COMPLETED, VgpuBar1SyncState,
+        VgpuChanSubmitState, VgpuDoorbellTicket, VgpuGuestTrapAction, VgpuPendingFenceC,
+        vgpu_bar1_sync_begin, vgpu_bar1_sync_finish, vgpu_bar1_sync_init,
+        vgpu_bar1_sync_mark_dirty, vgpu_bar1_sync_mark_revoked, vgpu_bar1_sync_needs,
+        vgpu_chan_submit_begin_prepare, vgpu_chan_submit_commit_doorbell,
+        vgpu_chan_submit_deactivate, vgpu_chan_submit_note_flushed,
+        vgpu_chan_submit_publish_active, vgpu_chan_submit_quarantine,
+        vgpu_decode_local_memory_range, vgpu_fence_eval_progress, vgpu_fence_queue_capacity,
+        vgpu_fence_queue_get, vgpu_fence_queue_has_free_slot, vgpu_fence_queue_has_pending,
+        vgpu_fence_queue_init, vgpu_fence_queue_push, vgpu_fence_queue_reset,
+        vgpu_fence_queue_retire, vgpu_fence_queue_storage_size, vgpu_fence_queue_take_overflow,
+        vgpu_guest_bar0_init_profile, vgpu_guest_bar0_mark_queue_ready,
+        vgpu_guest_bar0_raise_gsp_irq, vgpu_guest_bar0_raise_nonstall, vgpu_guest_bar0_read32,
+        vgpu_guest_bar0_reset, vgpu_guest_bar0_storage_size, vgpu_guest_bar0_window,
+        vgpu_guest_bar0_write32, vgpu_handlemap_init, vgpu_handlemap_insert,
+        vgpu_handlemap_lookup, vgpu_handlemap_purge_owner, vgpu_handlemap_remove,
+        vgpu_handlemap_storage_size, vgpu_release_can_restart_same_owner, vgpu_release_init,
+        vgpu_release_init_zero_fb, vgpu_release_is_quarantined, vgpu_release_is_reusable,
+        vgpu_release_state, vgpu_release_step, vgpu_release_storage_size, vgpu_rpc_decode_record,
+        vgpu_rpc_encode_reply, vgpu_tokenmap_init, vgpu_tokenmap_insert, vgpu_tokenmap_lookup,
+        vgpu_tokenmap_purge_owner, vgpu_tokenmap_remove, vgpu_tokenmap_remove_by_host,
+        vgpu_tokenmap_storage_size,
+    };
+
+    // 1. Local memory range decoder (lower_mag=0x18 bits 10:4, scale=10 bits 3:0 -> 24 GiB)
+    assert_eq!(vgpu_decode_local_memory_range((0x18u32 << 4) | 0x0au32), 24u64 << 30);
+    assert_eq!(vgpu_decode_local_memory_range(0), 0);
+
+    // 2. Guest BAR0 lifecycle
+    let gsz = vgpu_guest_bar0_storage_size();
+    assert!(gsz > 0 && gsz <= 4096);
+    let mut gbuf = vec![0u64; gsz.div_ceil(8)];
+    let gp = gbuf.as_mut_ptr().cast();
+    unsafe {
+        assert_eq!(vgpu_guest_bar0_init_profile(gp, 4u64 << 30, 1), VGPU_OK);
+        let mut val = 0u32;
+        assert_eq!(vgpu_guest_bar0_read32(gp, 0x0000_0000, 1000, &raw mut val), 1);
+        assert_ne!(val, 0);
+        let mut act = VgpuGuestTrapAction { kind: 0, arg_u32: 0, arg_u64: 0 };
+        assert_eq!(vgpu_guest_bar0_write32(gp, 0x0000_1700, 0x0012_3456, &raw mut act), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_window(gp), 0x0012_3456);
+        assert_eq!(vgpu_guest_bar0_mark_queue_ready(gp), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_raise_gsp_irq(gp), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_raise_nonstall(gp, 1, 0), VGPU_OK);
+        assert_eq!(vgpu_guest_bar0_reset(gp), VGPU_OK);
+    }
+
+    // 3. HandleMap & TokenMap cross-VM isolation
+    let hsz = vgpu_handlemap_storage_size();
+    let mut hbuf = vec![0u64; hsz.div_ceil(8)];
+    let hp = hbuf.as_mut_ptr().cast();
+    unsafe {
+        assert_eq!(vgpu_handlemap_init(hp), VGPU_OK);
+        assert_eq!(vgpu_handlemap_insert(hp, 1, 1, 0x100, 0xc1a1_0100, 0x0080), VGPU_OK);
+        let mut hh = 0u32;
+        let mut hc = 0u32;
+        assert_eq!(vgpu_handlemap_lookup(hp, 1, 1, 0x100, &raw mut hh, &raw mut hc), VGPU_OK);
+        assert_eq!((hh, hc), (0xc1a1_0100, 0x0080));
+        assert_eq!(vgpu_handlemap_lookup(hp, 2, 1, 0x100, &raw mut hh, &raw mut hc), VGPU_ERR_NOT_FOUND);
+        assert_eq!(vgpu_handlemap_remove(hp, 1, 1, 0x100, &raw mut hh), VGPU_OK);
+        assert_eq!(hh, 0xc1a1_0100);
+        assert_eq!(vgpu_handlemap_insert(hp, 1, 2, 0x101, 0xc1a1_0101, 0x0080), VGPU_OK);
+        assert_eq!(vgpu_handlemap_purge_owner(hp, 1, 2), 1);
+    }
+
+    let tsz = vgpu_tokenmap_storage_size();
+    let mut tbuf = vec![0u64; tsz.div_ceil(8)];
+    let tp = tbuf.as_mut_ptr().cast();
+    unsafe {
+        assert_eq!(vgpu_tokenmap_init(tp), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_insert(tp, 1, 1, 0x10, 0x80), VGPU_OK);
+        let mut ht = 0u32;
+        assert_eq!(vgpu_tokenmap_lookup(tp, 1, 1, 0x10, &raw mut ht), VGPU_OK);
+        assert_eq!(ht, 0x80);
+        assert_eq!(vgpu_tokenmap_remove_by_host(tp, 0x80), 1);
+        assert_eq!(vgpu_tokenmap_insert(tp, 1, 1, 0x11, 0x81), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_remove(tp, 1, 1, 0x11), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_insert(tp, 1, 1, 0x12, 0x82), VGPU_OK);
+        assert_eq!(vgpu_tokenmap_purge_owner(tp, 1, 1), 1);
+    }
+
+    // 4. RPC encode/decode roundtrip (buffer >= 4096 B)
+    let payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let mut rec = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    let mut dec_fn = 0u32;
+    let mut dec_res = 99u32;
+    let mut dec_plen = 0usize;
+    unsafe {
+        assert_eq!(
+            vgpu_rpc_encode_reply(
+                1,
+                76,
+                0,
+                9,
+                payload.as_ptr(),
+                payload.len(),
+                rec.as_mut_ptr(),
+                rec.len(),
+                &raw mut out_len,
+            ),
+            VGPU_OK
+        );
+        assert_eq!(
+            vgpu_rpc_decode_record(
+                rec.as_ptr(),
+                out_len,
+                &raw mut dec_fn,
+                &raw mut dec_res,
+                &raw mut dec_plen,
+            ),
+            VGPU_OK
+        );
+        assert_eq!((dec_fn, dec_res, dec_plen), (76, 0, 8));
+    }
+
+    // 5. Release FSM (normal + 0FB + quarantine)
+    let rsz = vgpu_release_storage_size();
+    let mut rbuf = vec![0u64; rsz.div_ceil(8)];
+    let rp = rbuf.as_mut_ptr().cast();
+    unsafe {
+        assert_eq!(vgpu_release_init(rp, 1, 1, 0x0620_0000, 1u64 << 30), VGPU_OK);
+        assert_eq!(vgpu_release_is_reusable(rp), 0);
+        assert_eq!(vgpu_release_is_quarantined(rp), 0);
+        for op in 0u32..=5 {
+            assert_eq!(vgpu_release_step(rp, op, 1), VGPU_OK);
+        }
+        assert_eq!(vgpu_release_can_restart_same_owner(rp), 1);
+        assert_eq!(vgpu_release_step(rp, 6, 1), VGPU_OK);
+        assert_eq!(vgpu_release_is_reusable(rp), 1);
+        assert_ne!(vgpu_release_state(rp), 0);
+
+        assert_eq!(vgpu_release_init_zero_fb(rp, 2, 1), VGPU_OK);
+        assert_eq!(vgpu_release_step(rp, 0, 1), VGPU_OK); // close_admission
+        assert_eq!(vgpu_release_step(rp, 1, 0), VGPU_ERR_QUARANTINE); // confirm_preempt(ok=false) -> quarantine
+        assert_eq!(vgpu_release_is_quarantined(rp), 1);
+        assert_eq!(vgpu_release_is_reusable(rp), 0);
+    }
+
+    // 6. Channel submit + FenceQueue + Bar1SyncState
+    let mut cst = VgpuChanSubmitState {
+        lifecycle: 0,
+        reserved: 0,
+        incarnation: 0,
+        mirror_epoch: 0,
+        last_committed_seq: 0,
+    };
+    let ticket = VgpuDoorbellTicket {
+        incarnation: 1,
+        seq: 1,
+        required_mirror_epoch: 1,
+        pre_sync_ok: 1,
+        vm_quarantined: 0,
+    };
+    unsafe {
+        assert_eq!(vgpu_chan_submit_begin_prepare(&raw mut cst, 1), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_publish_active(&raw mut cst, 1, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_note_flushed(&raw mut cst, 1), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_commit_doorbell(&raw mut cst, &raw const ticket), 1);
+        assert_eq!(vgpu_chan_submit_deactivate(&raw mut cst), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_quarantine(&raw mut cst), VGPU_OK);
+        assert_eq!(vgpu_chan_submit_begin_prepare(&raw mut cst, 2), VGPU_ERR_INVAL);
+    }
+
+    let fsz = vgpu_fence_queue_storage_size();
+    let mut fbuf = vec![0u64; fsz.div_ceil(8)];
+    let fp = fbuf.as_mut_ptr().cast();
+    assert!(vgpu_fence_queue_capacity() >= 16);
+    let pf_in = VgpuPendingFenceC {
+        active: 1,
+        chan_idx: 1,
+        chan_incarnation: 1,
+        uaddr: 0x1000,
+        userd_is_sys: 1,
+        gp_entries: 64,
+        put_target: 10,
+        sem_valid: 1,
+        sem_pa: 0x2000,
+        sem_is_sys: 1,
+        sem_val: 7,
+        dirty_full: 0,
+        dirty_cnt: 0,
+        dirty_pages: [0u64; 8],
+        age: 0,
+        reserved: 0,
+    };
+    let mut pf_out: VgpuPendingFenceC = unsafe { core::mem::zeroed() };
+    let mut slot = 99u32;
+    unsafe {
+        assert_eq!(vgpu_fence_queue_init(fp), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_has_pending(fp), 0);
+        assert_eq!(vgpu_fence_queue_has_free_slot(fp), 1);
+        assert_eq!(vgpu_fence_queue_push(fp, &raw const pf_in, &raw mut slot), VGPU_OK);
+        assert_eq!(slot, 0);
+        assert_eq!(vgpu_fence_queue_has_pending(fp), 1);
+        assert_eq!(vgpu_fence_queue_get(fp, 0, &raw mut pf_out), 1);
+        assert_eq!((pf_out.chan_idx, pf_out.put_target, pf_out.sem_val), (1, 10, 7));
+        assert_eq!(vgpu_fence_eval_progress(1, 1, 10, 10, 64, 1, 1, 7, 7), VGPU_FENCE_COMPLETED);
+        assert_eq!(vgpu_fence_queue_retire(fp, 0), VGPU_OK);
+        assert_eq!(vgpu_fence_queue_take_overflow(fp, 1), 0);
+        assert_eq!(vgpu_fence_queue_reset(fp), VGPU_OK);
+    }
+
+    let mut bs = VgpuBar1SyncState { dirty_gen: 0, synced_gen: 0, synced: 0, quarantined: 0 };
+    unsafe {
+        assert_eq!(vgpu_bar1_sync_init(&raw mut bs), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&raw const bs), 1);
+        assert_eq!(vgpu_bar1_sync_mark_dirty(&raw mut bs), VGPU_OK);
+        let mut snap = 0u64;
+        assert_eq!(vgpu_bar1_sync_begin(&raw const bs, &raw mut snap), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_finish(&raw mut bs, snap, 1, 1, 1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&raw const bs), 0);
+        assert_eq!(vgpu_bar1_sync_mark_revoked(&raw mut bs, 1), VGPU_OK);
+        assert_eq!(vgpu_bar1_sync_needs(&raw const bs), 1);
+    }
+}

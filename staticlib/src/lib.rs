@@ -18,7 +18,13 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe {
         core::arch::asm!("ud2", options(noreturn, nomem, nostack));
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    // SAFETY: `brk #1` traps immediately on ARM64 without wedging the host thread.
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn, nomem, nostack));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     loop {
         core::hint::spin_loop();
     }

@@ -180,6 +180,7 @@ struct vgpu_pt_node *mdev_pt_get_or_alloc(struct vgpu_rs_mdev *m,
 	node->dirty = true;
 	node->child_dirty = true;
 	node->reserved_slot = -1;
+	node->reserved_slot_host_owned = false;
 	node->hdma_min = U64_MAX;
 	node->hdma_max = 0ULL;
 	hlist_add_head(&node->hnode, &m->pt_ht[bkt]);
@@ -843,6 +844,8 @@ static int32_t mdev_vas_acquire_cb(void *ctx, uint64_t guest_pa, uint32_t is_sys
 	out_info->gcopy_valid = node->gcopy_valid ? 1u : 0u;
 	out_info->hash_valid = node->hash_valid ? 1u : 0u;
 	out_info->reserved_slot = node->reserved_slot;
+	out_info->reserved_slot_host_owned = node->reserved_slot_host_owned ? 1u : 0u;
+	out_info->pad = 0u;
 	out_info->last_hash = node->last_hash;
 	return 0;
 }
@@ -887,38 +890,13 @@ static bool mdev_apply_ce_pre_overlays_locked(struct vgpu_rs_mdev *m, u64 guest_
 	return any_overlaid;
 }
 
-/* Fast 4-way parallel 64-bit table fingerprint — bit-for-bit identical to
- * Rust `vas_table_hash_u64s()` in `hw/src/mdev_mmu.rs`. */
-static u64 mdev_vas_table_hash_u64s(const u64 *entries, size_t count)
+/* Verus-verified keyed SipHash-2-4 table fingerprint — single source of truth
+ * shared bit-for-bit with Rust `vas_table_hash_u64s()` in `hw/src/mdev_mmu.rs`. */
+static u64 mdev_vas_table_hash_u64s(const struct vgpu_rs_dev *d,
+				    const u64 *entries, size_t count)
 {
-	u64 h0 = 0xcbf29ce484222325ULL;
-	u64 h1 = 0x84222325cbf29ce4ULL;
-	u64 h2 = 0x517cc1b727220a95ULL;
-	u64 h3 = 0x9e3779b97f4a7c15ULL;
-	size_t i = 0;
-	size_t n4 = count & ~(size_t)3u;
-	u64 h;
-
-	for (; i < n4; i += 4) {
-		h0 = (h0 ^ entries[i + 0]) * 0xbf58476d1ce4e5b9ULL;
-		h0 ^= h0 >> 31;
-		h1 = (h1 ^ entries[i + 1]) * 0x94d049bb133111ebULL;
-		h1 ^= h1 >> 31;
-		h2 = (h2 ^ entries[i + 2]) * 0xbf58476d1ce4e5b9ULL;
-		h2 ^= h2 >> 31;
-		h3 = (h3 ^ entries[i + 3]) * 0x94d049bb133111ebULL;
-		h3 ^= h3 >> 31;
-	}
-	h = h0
-	  ^ rol64(h1 * 0x9e3779b97f4a7c15ULL, 17)
-	  ^ rol64(h2 * 0xbf58476d1ce4e5b9ULL, 31)
-	  ^ rol64(h3 * 0x94d049bb133111ebULL, 47);
-	for (; i < count; i++) {
-		h = (h ^ entries[i]) * 0xbf58476d1ce4e5b9ULL;
-		h ^= h >> 31;
-	}
-	h *= 0x94d049bb133111ebULL;
-	return h ^ (h >> 31);
+	return vgpu_siphash24_u64s_v1(d->pt_hash_key[0], d->pt_hash_key[1],
+				      0ULL, entries, count);
 }
 
 /* Append a visited guest-SYSMEM PT node to the active root's flat fast-verify
@@ -984,7 +962,7 @@ static void mdev_vas_prepin_v3_leaf_locked(struct vgpu_rs_mdev *m,
 		return;
 
 	if (node->hash_valid) {
-		h = mdev_vas_table_hash_u64s(entries, count);
+		h = mdev_vas_table_hash_u64s(m->parent, entries, count);
 		if (lvl == 5u) {
 			if ((h & ~1ULL) == (node->last_hash & ~1ULL))
 				return;
@@ -1129,6 +1107,13 @@ static void mdev_vas_write_host_cb(void *ctx, uint64_t hdl, size_t idx, uint64_t
 
 	if (!node || !node->cpu || idx >= 512u)
 		return;
+	if (node->reserved_slot_host_owned && node->reserved_slot >= 0) {
+		u8 glvl = node->level & 0x7fu;
+		s32 slot_i = (glvl == 0u) ? (s32)(idx >> 1) : (s32)idx;
+
+		if (slot_i == node->reserved_slot)
+			node->reserved_slot_host_owned = false;
+	}
 	htbl = (u64 *)node->cpu;
 	if (htbl[idx] != val) {
 		WRITE_ONCE(htbl[idx], val);
@@ -1323,7 +1308,7 @@ static bool mdev_vas_root_fast_verify_locked(struct vgpu_rs_mdev *m,
 			return false;
 
 		va = kmap_local_page(n->meta_pin->page);
-		h = mdev_vas_table_hash_u64s((const u64 *)((const u8 *)va + pg_off), cnt_u64);
+		h = mdev_vas_table_hash_u64s(m->parent, (const u64 *)((const u8 *)va + pg_off), cnt_u64);
 		kunmap_local(va);
 
 		/* Verify against BOTH this root's snapshot expected_hash (catches
@@ -1603,20 +1588,29 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			}
 		}
 		if (!pdb_lo && !pdb_hi && ch->hw_inst_cpu && ch->hw_inst_sz >= 0x208u) {
-			/* On 0FB channels, GSP-RM writes the mirrored host DMA PDB into our
-			 * host-owned hw_inst_cpu+0x200 during ALLOC/SET_PAGE_DIRECTORY.
-			 * Reverse-map to the guest GPA before caching in ch->guest_pdb so
-			 * VFIO dma_unmap and VAS deduplication always see the guest GPA! */
+			/* On host-owned hw_inst channels (0FB or discrete ADDR_SYSMEM instanceMem),
+			 * GSP-RM writes the mirrored host PDB into our host-owned hw_inst_cpu+0x200
+			 * during ALLOC/SET_PAGE_DIRECTORY. Reverse-map to the guest GPA before
+			 * caching in ch->guest_pdb so VFIO dma_unmap and VAS deduplication always
+			 * see the guest GPA! */
 			u32 hlo = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x200u);
 			u32 hhi = get_unaligned_le32((const u8 *)ch->hw_inst_cpu + 0x204u);
 			u64 hpa = ((u64)hhi << 32) | (u64)(hlo & ~0xfffu);
-			if (hpa && (hlo & 3u) >= 2u) {
+			u32 htgt = hlo & 3u;
+			if (hpa && htgt == 0u && !mdev_is_zero_fb(m) &&
+			    hpa >= m->slice.base && hpa < m->slice.base + m->slice.size) {
+				u64 gpa = hpa - m->slice.base;
+				pdb_lo = (u32)(gpa & ~0xfffULL) | (hlo & 0xfffu);
+				pdb_hi = (u32)(gpa >> 32);
+				put_unaligned_le32(pdb_lo, snap_pdb + 0);
+				put_unaligned_le32(pdb_hi, snap_pdb + 4);
+			} else if (hpa && htgt >= 2u) {
 				u64 orig_pa = 0;
 				bool orig_sys = false;
 				u8 root_lvl = mdev_is_v3(m) ? 6u : 3u;
 				if (mdev_pt_reverse_dma(m, hpa, root_lvl, &orig_pa, &orig_sys)) {
 					pdb_lo = (u32)(orig_pa & ~0xfffULL) |
-						 (orig_sys ? (hlo & 3u) : 0u) | (hlo & 0xffcu);
+						 (orig_sys ? htgt : 0u) | (hlo & 0xffcu);
 					pdb_hi = (u32)(orig_pa >> 32);
 				} else {
 					pdb_lo = hlo;
@@ -1700,7 +1694,13 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 	{
 		u64 install_pd3_dma = mres.pd3_dma;
 		bool need_install = !ch->mirror_installed ||
+				    ch->mirror_pd3_dma == 0ULL ||
 				    ch->mirror_pd3_dma != mres.pd3_dma;
+
+		if (!install_pd3_dma) {
+			mutex_unlock(&m->pt_lock);
+			return -EIO;
+		}
 
 		/* For shadowed physical-CE channels, splice the per-VAS shared host-only
 		 * [PD4[0]->]PD3[0]->PD2[3]->PD1[511] -> m->shadow_pd0[slot] shadow hole
@@ -1796,6 +1796,8 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 					atomic_set(&m->pt_vram_dirty, 1);
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
 				m->pt_any_changed = true;
+				if (out_inst_updated)
+					*out_inst_updated = true;
 			}
 			mutex_unlock(&m->pt_lock);
 			if (need_install) {
@@ -1818,8 +1820,11 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 				u32 blk, sci;
 
 				if (vgpu_rs_phys_vram_rw(d, m->slice.base + ch->inst_base + VGPU_RAMIN_PDB_OFF,
-							 cur_pdb, sizeof(cur_pdb), false) == 0 &&
-				    (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1])) {
+							 cur_pdb, sizeof(cur_pdb), false) != 0) {
+					mutex_unlock(&m->pt_lock);
+					return -EIO;
+				}
+				if (cur_pdb[0] != new_pdb[0] || cur_pdb[1] != new_pdb[1]) {
 					pr_warn_ratelimited("vgpu_rs[vm%u]: VRAM inst+0x200 drifted ho=0x%x cur=%08x:%08x want=%08x:%08x -> restoring\n",
 							    m->vm_id, ch->ho, cur_pdb[1], cur_pdb[0], new_pdb[1], new_pdb[0]);
 					need_install = true;
@@ -1829,8 +1834,10 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 						     VGPU_RAMIN_SC_PDB_OFF + (u64)blk * 16ULL;
 
 					if (!mdev_fbheap_in_slice(d, &m->slice, sc_off, sizeof(cur_sc)) ||
-					    vgpu_rs_phys_vram_rw(d, sc_off, cur_sc, sizeof(cur_sc), false) != 0)
-						break;
+					    vgpu_rs_phys_vram_rw(d, sc_off, cur_sc, sizeof(cur_sc), false) != 0) {
+						mutex_unlock(&m->pt_lock);
+						return -EIO;
+					}
 					for (sci = 0; sci < 16u; sci++) {
 						u32 sc_lo = cur_sc[sci * 4u + 0u];
 						u32 sc_hi = cur_sc[sci * 4u + 1u];
@@ -1869,6 +1876,7 @@ static int mdev_sync_chan_vas(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 			return 0;
 		}
 		mutex_unlock(&m->pt_lock);
+		return -EIO;
 	}
 	return 0;
 }
@@ -2651,6 +2659,10 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 		if (write) {
 			bool single_pg = (len <= 4096u &&
 					  (((pa ^ (pa + len - 1ULL)) & ~0xfffULL) == 0ULL));
+			/* Hold inst_wr_sem (shared reader) across BOTH the pdb_lock overlap check
+			 * AND the physical VRAM write so concurrent channel activation cannot race
+			 * a new inst_base into [pa, pa + len) between unlock and write. */
+			down_read(&m->inst_wr_sem);
 			spin_lock_irqsave(&m->pdb_lock, pflags);
 			if (!single_pg ||
 			    test_bit((unsigned long)((pa >> 12) & 0xfffULL), m->inst_pdb_bloom)) {
@@ -2725,6 +2737,7 @@ int mdev_guest_mem_rw(struct vgpu_rs_mdev *m, u64 pa, bool is_sys,
 				} else {
 					wr_err = vgpu_rs_phys_vram_rw(d, m->slice.base + pa, buf, len, true);
 				}
+				up_read(&m->inst_wr_sem);
 				/* Always conservatively mark dirty across the attempted write range
 				 * EVEN on partial write error so any written prefix cannot escape
 				 * mirror invalidation (Astra R4 #6). */
@@ -3394,22 +3407,41 @@ void vgpu_hw_bar1_init(struct vgpu_rs_dev *d)
 	}
 }
 
+bool mdev_zero_bar1_slot_pts_locked(struct vgpu_rs_dev *d,
+				     const struct vgpu_bar1_slot *bslot,
+				     void *zero_pd0)
+{
+	u64 pt_small_bytes = (u64)bslot->pd0_slots * 4096ULL;
+	u64 pt_big_bytes = (u64)bslot->pd0_slots * bslot->pt_big_stride;
+
+	if (vgpu_rs_phys_vram_rw(d, bslot->pd0_pa, zero_pd0,
+				 (size_t)bslot->pd0_bytes, true) != 0)
+		return false;
+	if (mdev_flush_phys_mmu(d) != 0)
+		return false;
+	if (pt_small_bytes > 0ULL &&
+	    vgpu_rs_phys_vram_zero(d, bslot->pt_small_pa, pt_small_bytes) != 0)
+		return false;
+	if (pt_big_bytes > 0ULL &&
+	    vgpu_rs_phys_vram_zero(d, bslot->pt_big_pa, pt_big_bytes) != 0)
+		return false;
+	return true;
+}
+
 static bool mdev_revoke_bar1_hw_locked(struct vgpu_rs_mdev *m,
 				       const struct vgpu_bar1_slot *bslot)
 {
 	struct vgpu_rs_dev *d = m->parent;
 	unsigned long bflags;
-	bool wr_ok, flush_ok;
+	bool flush_ok;
 
 	memset(m->bar1_pd0_cache, 0, (size_t)bslot->pd0_bytes);
 	memset(m->bar1_pt_hash, 0, (size_t)bslot->pd0_bytes);
-	wr_ok = (vgpu_rs_phys_vram_rw(d, bslot->pd0_pa, m->bar1_pd0_cache,
-				      (size_t)bslot->pd0_bytes, true) == 0);
 	bitmap_zero(m->bar1_4k_bloom, 65536);
 	m->bar1_2m_cnt = 0;
 	m->bar1_has_mapped_vram = false;
 	smp_store_release(&m->bar1_has_pt_overlap, false);
-	flush_ok = (wr_ok && mdev_flush_phys_mmu(d) == 0);
+	flush_ok = mdev_zero_bar1_slot_pts_locked(d, bslot, m->bar1_pd0_cache);
 	spin_lock_irqsave(&m->bar1_sync_lock, bflags);
 	(void)vgpu_bar1_sync_mark_revoked(&m->bar1_sync, flush_ok ? 1u : 0u);
 	spin_unlock_irqrestore(&m->bar1_sync_lock, bflags);

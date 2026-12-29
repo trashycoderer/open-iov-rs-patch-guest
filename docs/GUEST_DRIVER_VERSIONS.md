@@ -92,6 +92,10 @@ guest driver ──► guest_abi (guest → host) ──► RPC mediator ──�
   project. Fields the recordings do not settle read as zero or "none" in the guest. Other
   branches may still show `ERR!`; see [Recording sensor commands](#recording-sensor-commands).
 - Changing the board's power limit from a guest stays blocked: it affects every VM.
+- Upstream now refuses privileged diagnostic, BINAPI and I2C commands from guests.
+  Recorded 570 and 580 guests send a few that used to succeed: `0x20810108`,
+  `0x208f1105` and `0x402c0101`, plus `0x20810107` from 580.196.11 only. They now get
+  `NOT_SUPPORTED`. The effect on 580 guests has not been checked on hardware.
 - The guest gets the features of the **host** firmware. A newer guest driver does
   not add features that need newer firmware.
 - Some query commands take a list of item numbers. A newer guest can ask for an

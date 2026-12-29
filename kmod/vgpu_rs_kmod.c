@@ -28,6 +28,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/random.h>
 #include <linux/pm_runtime.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -45,6 +46,7 @@
 #include "mdev_compat.h"
 #include "vgpu_rs_kmod.h"
 #include "vgpu_rs_fault_test.h"
+#include "vgpu_rs_host_video.h"
 
 static char *bdf = "";
 module_param(bdf, charp, 0444);
@@ -1184,6 +1186,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	if (!d || !d->chip_detected || !d->bar0_lo || !d->pramin_wc || len == 0 ||
 	    (phys_fb_off & 3u) || (len & 3u))
 		return -EINVAL;
+	if (READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+		return -ESHUTDOWN;
 	if (phys_fb_off + len < phys_fb_off)
 		return -EINVAL;
 	if (d->fb_bytes && phys_fb_off + len > d->fb_bytes)
@@ -1238,6 +1243,11 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 				pr_err("vgpu_rs: CE scrub quiesce FAILED after readback mismatch — refusing reuse (fail-closed)\n");
 				return -EIO;
 			}
+		} else if (crc == -ESHUTDOWN) {
+			/* PF-stop / emergency reset tripped after CE doorbell was rung:
+			 * NEVER fall back to WC PRAMIN while CE DMA or PCIe reset may be live! */
+			pr_err("vgpu_rs: CE scrub aborted by PF-stop/reset — refusing WC PRAMIN fallback (fail-closed)\n");
+			return -ESHUTDOWN;
 		} else if (crc == -ETIMEDOUT) {
 			/* Timeout with GPU work potentially in flight: MUST confirm channel
 			 * preempt/free before falling back to WC PRAMIN CPU zeroing! */
@@ -1247,6 +1257,9 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 			}
 			pr_warn("vgpu_rs: CE scrub quiesced cleanly after timeout — falling back to WC PRAMIN\n");
 		}
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+			return -ESHUTDOWN;
 		/* -ENODEV / -EINVAL: scrubber disabled or unaligned (nothing submitted) -> safe fallback. */
 	}
 
@@ -1261,14 +1274,27 @@ int vgpu_rs_phys_vram_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 		u32 rb;
 		u64 t_chunk, hw_ns;
 
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
+			return -ESHUTDOWN;
+
 		spin_lock_irqsave(&d->pramin_lock, flags);
 		t_chunk = ktime_get_ns();
 		if (!d->pramin_win_valid || d->pramin_win_cur != reg_val) {
 			u32 win_reg = d->chip.reg_pbus_bar0_window;
+			u32 win_rb;
+
 			mb();
 			writel(reg_val, d->bar0_lo + win_reg);
-			(void)readl(d->bar0_lo + win_reg);
+			win_rb = readl(d->bar0_lo + win_reg);
 			rmb();
+			if (win_rb != reg_val) {
+				d->pramin_win_valid = false;
+				spin_unlock_irqrestore(&d->pramin_lock, flags);
+				pr_err("vgpu_rs: phys_vram_zero BAR0_WINDOW mismatch want=0x%08x got=0x%08x\n",
+				       reg_val, win_rb);
+				return -EIO;
+			}
 			d->pramin_win_cur = reg_val;
 			d->pramin_win_valid = true;
 		}
@@ -1912,9 +1938,17 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 	    d->chip.profile_id == VGPU_PROFILE_GA102_RTX3090 ||
 	    d->chip.profile_id == VGPU_PROFILE_AD102_RTX4090 ||
 	    d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090) {
-		rc = vgpu_rs_mdev_init(d);
+		/* Reserve opt-in Host Video FbHeap slice BEFORE publishing mdev_parent
+		 * in sysfs so concurrent mdev probes cannot race host VRAM reservation
+		 * and max_instances reflects remaining guest VRAM accurately. */
+		rc = vgpu_hv_optin_init(d);
 		if (rc)
 			return rc;
+		rc = vgpu_rs_mdev_init(d);
+		if (rc) {
+			vgpu_hv_optin_exit(d);
+			return rc;
+		}
 	} else {
 		pr_info("vgpu_rs: host GSP-RM + Verus FbHeap READY on %s (unsupported mdev profile=%u)\n",
 			pci_name(d->pdev), d->chip.profile_id);
@@ -3317,6 +3351,10 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 			pci_name(d->pdev), sc15, (sc15 >> 29) & 0x7u);
 	}
 
+	rc = vgpu_hv_optin_preflight(d, boot_gsp);
+	if (rc)
+		return rc;
+
 	/* Load firmware through an ephemeral module-owned virtual device rather
 	 * than `&d->pdev->dev` so Linux's firmware loader (`fw_add_devm_name`)
 	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
@@ -3413,6 +3451,7 @@ static void cleanup_dev(struct vgpu_rs_dev *d)
 	if (!d)
 		return;
 	vgpu_rs_mdev_exit(d);
+	vgpu_hv_optin_exit(d);
 	run_teardown_if_needed(d);
 	/* Dispose PF-owned golden capture DMA ONLY after GSP teardown or emergency PF
 	 * stop confirms hardware is halted; retain quarantined DMA if either failed
@@ -3488,7 +3527,11 @@ static int __init vgpu_rs_init(void)
 	mutex_init(&d->heap_lock);
 	mutex_init(&d->mmu_inv_lock);
 	mutex_init(&d->ce_scrub_lock);
+	mutex_init(&d->singleton_lock);
+	mutex_init(&d->golden_lock);
+	spin_lock_init(&d->nonstall_lock);
 	spin_lock_init(&d->pramin_lock);
+	get_random_bytes(d->pt_hash_key, sizeof(d->pt_hash_key));
 
 	d->pdev = pci_get_domain_bus_and_slot(dom, bus, PCI_DEVFN(dev, fn));
 	if (!d->pdev) {

@@ -672,14 +672,26 @@ static int scrub_submit_and_wait_locked(struct vgpu_rs_dev *d,
 
 	deadline = ktime_add_ms(ktime_get(), 5000);
 	for (;;) {
-		u64 got;
 		dma_rmb();
-		got = READ_ONCE(*sem);
-		if (got >= target_seq)
-			return 0;
-		if (READ_ONCE(d->pf_fatal_reset))
-			return -ENODEV;
+		if (s->chan_cls == 0xc46fu) {
+			u32 got32 = READ_ONCE(*(const u32 *)sem);
+
+			if ((s32)(got32 - (u32)target_seq) >= 0)
+				return 0;
+		} else {
+			u64 got = READ_ONCE(*sem);
+
+			if (got >= target_seq)
+				return 0;
+		}
+		if (READ_ONCE(d->pf_fatal_reset) ||
+		    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING) {
+			s->ready = false;
+			return -ESHUTDOWN;
+		}
 		if (ktime_after(ktime_get(), deadline)) {
+			u64 got = (s->chan_cls == 0xc46fu) ? (u64)READ_ONCE(*(const u32 *)sem)
+							   : READ_ONCE(*sem);
 			u32 gp_get = READ_ONCE(userd[0x88u / 4u]);
 			u32 pb_get = READ_ONCE(userd[0x44u / 4u]);
 			u32 pb_put = READ_ONCE(userd[0x40u / 4u]);
@@ -708,7 +720,8 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 	u64 done = 0;
 	int rc = 0;
 
-	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset))
+	if (!d || !d->gsp_booted || READ_ONCE(d->pf_fatal_reset) ||
+	    READ_ONCE(d->pf_stop_state) != VGPU_PF_STOP_RUNNING)
 		return -ENODEV;
 	if (!len || (phys_fb_off & (VGPU_SCRUB_ALIGN - 1ULL)) ||
 	    (len & (VGPU_SCRUB_ALIGN - 1ULL)))
@@ -758,11 +771,13 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 				bool is_last = (done + chunk >= len) ||
 					       (batch_done + chunk >= VGPU_SCRUB_BATCH_MAX) ||
 					       (dw + 40u >= VGPU_SCRUB_PB_MAX_DW);
-				/* DISABLE_PLC_TRUE(1<<26) | DST_TYPE_PHYSICAL(0x2000) |
-				 * REMAP_ENABLE(0x400) | DST_PITCH(0x100) | SRC_PITCH(0x80) |
-				 * MULTI_LINE_FALSE(0). Intermediate chunks use PIPELINED (1);
-				 * final chunk uses NON_PIPELINED (2) | FLUSH (0x4). */
-				u32 launch = 0x04002580u | (is_last ? 0x00000006u : 0x00000001u);
+				/* Ampere+ adds DISABLE_PLC_TRUE (1<<26); omit on Turing 0xc5b5.
+				 * DST_TYPE_PHYSICAL(0x2000) | REMAP_ENABLE(0x400) | DST_PITCH(0x100) |
+				 * SRC_PITCH(0x80) | MULTI_LINE_FALSE(0). Intermediate chunks use
+				 * PIPELINED (1); final chunk uses NON_PIPELINED (2) | FLUSH (0x4). */
+				u32 plc_bit = (s->ce_cls == 0xc5b5u) ? 0u : 0x04000000u;
+				u32 launch = plc_bit | 0x00002580u |
+					     (is_last ? 0x00000006u : 0x00000001u);
 
 				pb[dw++] = ce_inc(4u, 0x0408u, 2u); /* OFFSET_OUT_UPPER, LOWER */
 				pb[dw++] = (u32)(addr >> 32);
@@ -777,17 +792,27 @@ int vgpu_rs_ce_scrub_zero(struct vgpu_rs_dev *d, u64 phys_fb_off, u64 len)
 			}
 		}
 
-		/* Host completion trailer: SYS_MEMBAR + 64-bit RELEASE_WFI semaphore. */
+		/* Host completion trailer: SYS_MEMBAR + RELEASE_WFI semaphore.
+		 * Turing 0xc46f uses legacy SEMAPHOREA..D (0x0010..0x001c, 32-bit payload);
+		 * Ampere+ (0xc56f/0xca6f) uses SEM_ADDR_LO..SEM_EXECUTE (0x005c..0x006c, 64-bit). */
 		target_seq = ++s->seq;
 		pb[dw++] = 0x2002000cu; /* INCR subch 0, count 2, MEM_OP_C/D */
 		pb[dw++] = 0x00000000u; /* SYS_MEMBAR */
 		pb[dw++] = 5u << 27;    /* MEMBAR */
-		pb[dw++] = 0x20050017u; /* INCR subch 0, count 5, SEM_ADDR_LO..SEM_EXECUTE */
-		pb[dw++] = (u32)(sem_va & 0xfffffffcu);
-		pb[dw++] = (u32)((sem_va >> 32) & 0xffu);
-		pb[dw++] = (u32)(target_seq & 0xffffffffu);
-		pb[dw++] = (u32)(target_seq >> 32);
-		pb[dw++] = 0x01100001u; /* RELEASE | RELEASE_WFI | PAYLOAD_SIZE_64BIT */
+		if (s->chan_cls == 0xc46fu) {
+			pb[dw++] = 0x20040004u; /* INCR subch 0, count 4, SEMAPHOREA..SEMAPHORED */
+			pb[dw++] = (u32)((sem_va >> 32) & 0xffu);
+			pb[dw++] = (u32)(sem_va & 0xfffffffcu);
+			pb[dw++] = (u32)(target_seq & 0xffffffffu);
+			pb[dw++] = 0x01000002u; /* RELEASE(2) | RELEASE_WFI_EN(0) | RELEASE_SIZE_4BYTE(1<<24) */
+		} else {
+			pb[dw++] = 0x20050017u; /* INCR subch 0, count 5, SEM_ADDR_LO..SEM_EXECUTE */
+			pb[dw++] = (u32)(sem_va & 0xfffffffcu);
+			pb[dw++] = (u32)((sem_va >> 32) & 0xffu);
+			pb[dw++] = (u32)(target_seq & 0xffffffffu);
+			pb[dw++] = (u32)(target_seq >> 32);
+			pb[dw++] = 0x01100001u; /* RELEASE | RELEASE_WFI | PAYLOAD_SIZE_64BIT */
+		}
 
 		rc = scrub_submit_and_wait_locked(d, s, pb_off, dw, target_seq);
 		if (rc)

@@ -73,8 +73,9 @@ SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
-	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
-	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_siphash24_u64s_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_scratch_set_hash_key_v1 vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_scratch_set_hash_key_v1 vgpu_vas_mirror_pd3_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
@@ -111,12 +112,33 @@ SYMS := \
 	vgpu_decode_local_memory_range vgpu_fw_parse_elf_chip_v1 \
 	vgpu_fw_read_vbios_fwsec_v2 vgpu_fw_stage_fwsec_v2 \
 	vgpu_fw_stage_booter_tu102 vgpu_boot_fwsec_frts_tu102 \
-	vgpu_boot_booter_load_tu102 vgpu_boot_teardown_tu102
+	vgpu_boot_booter_load_tu102 vgpu_boot_teardown_tu102 \
+	vgpu_host_video_classify_bar0_page_v1 vgpu_host_video_needs_4k_guard_v1 \
+	vgpu_host_video_validate_vram_v1 vgpu_host_video_relocate_fb_v1 \
+	vgpu_host_video_allow_disp_rpc_v1
 
 TCB_SYMS := \
 	vgpu_range_ok vgpu_slice_ok vgpu_window_in_host_va_hole vgpu_page_span_count \
 	vgpu_vid_leaf_in_slice vgpu_vid_leaf_build vgpu_sanitize_kind \
-	vgpu_allowlist_decide vgpu_fbheap_avail_slices_v1 \
+	vgpu_allowlist_decide \
+	vgpu_rpc_decode_record vgpu_rpc_encode_reply \
+	vgpu_fbheap_storage_size vgpu_fbheap_init \
+	vgpu_fbheap_note_rm_alloc vgpu_fbheap_build vgpu_fbheap_scrub_begin \
+	vgpu_fbheap_scrub_submit vgpu_fbheap_scrub_done vgpu_fbheap_alloc_slice \
+	vgpu_fbheap_in_slice vgpu_fbheap_release_slice vgpu_fbheap_avail_slices_v1 \
+	vgpu_guest_bar0_storage_size \
+	vgpu_guest_bar0_init_profile vgpu_guest_bar0_init_chip_v1 \
+	vgpu_guest_bar0_mark_gb202_halted \
+	vgpu_guest_bar0_reset vgpu_guest_bar0_read32 vgpu_guest_bar0_write32 \
+	vgpu_guest_bar0_mark_queue_ready vgpu_guest_bar0_raise_gsp_irq \
+	vgpu_guest_bar0_raise_nonstall vgpu_guest_bar0_window \
+	vgpu_handlemap_storage_size vgpu_handlemap_init \
+	vgpu_handlemap_insert vgpu_handlemap_lookup \
+	vgpu_handlemap_remove vgpu_handlemap_purge_owner \
+	vgpu_tokenmap_storage_size \
+	vgpu_tokenmap_init vgpu_tokenmap_insert \
+	vgpu_tokenmap_lookup vgpu_tokenmap_remove vgpu_tokenmap_remove_by_host \
+	vgpu_tokenmap_purge_owner \
 	vgpu_release_storage_size \
 	vgpu_release_init vgpu_release_init_zero_fb vgpu_release_step \
 	vgpu_release_is_reusable vgpu_release_is_quarantined \
@@ -136,8 +158,9 @@ TCB_SYMS := \
 	vgpu_bar1_layout_v1 vgpu_bar1_slot_v1 \
 	vgpu_policy_foreign_root_v1 vgpu_profile_engine_runlist_v1 \
 	vgpu_gmmu_walk_v1 vgpu_gmmu_decode_pde_v1 \
-	vgpu_bar1_scratch_size vgpu_bar1_mirror_pd0_v1 \
-	vgpu_vas_scratch_size vgpu_vas_mirror_pd3_v1 \
+	vgpu_siphash24_u64s_v1 \
+	vgpu_bar1_scratch_size vgpu_bar1_scratch_set_hash_key_v1 vgpu_bar1_mirror_pd0_v1 \
+	vgpu_vas_scratch_size vgpu_vas_scratch_set_hash_key_v1 vgpu_vas_mirror_pd3_v1 \
 	vgpu_vas_mirror_node_level_v1 \
 	vgpu_gmmu_walk_v3 vgpu_gmmu_decode_pde_v3 \
 	vgpu_gmmu_encode_vram_pde4k_v3 vgpu_gmmu_encode_vram_pde_big_v3 \
@@ -160,7 +183,10 @@ TCB_SYMS := \
 	vgpu_profile_is_tracked_alloc_v1 vgpu_profile_alloc_kind_v1 \
 	vgpu_guest_abi_resolve_v1 vgpu_guest_abi_ctrl_hdr_v1 \
 	vgpu_guest_abi_request_v1 vgpu_guest_abi_reply_v1 \
-	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1
+	vgpu_pci_candidate_v1 vgpu_chip_detect_v1 vgpu_chip_fw_paths_v1 \
+	vgpu_host_video_classify_bar0_page_v1 vgpu_host_video_needs_4k_guard_v1 \
+	vgpu_host_video_validate_vram_v1 vgpu_host_video_relocate_fb_v1 \
+	vgpu_host_video_allow_disp_rpc_v1
 
 rust-obj:
 	cd .. && RUSTFLAGS="$(RUSTFLAGS_KMOD)" cargo +nightly build --release \
@@ -257,12 +283,16 @@ rust-obj-check-negatives:
 MDEV_OBJS := mdev_compat.o mdev_vfio.o mdev_mmu.o mdev_ce.o mdev_rpc.o mdev_bar.o
 
 modules: rust-obj
-	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs.o vgpu_rs.ko
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs.o vgpu_rs.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) modules
 
 fault-test-modules: rust-obj
-	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs_fault_test.o vgpu_rs_fault_test.ko
 	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_FAULT_TEST=1 modules
+
+host-video-modules: rust-obj
+	rm -f vgpu_rs_kmod.o vgpu_rs_ce_scrub.o $(MDEV_OBJS) vgpu_rs_ce_shadow.o vgpu_rs_fault_hooks.o vgpu_rs_hv_optin.o vgpu_rs_host_video.o vgpu_rs_host_video.ko
+	$(MAKE) -C $(KDIR) M=$(CURDIR) VGPU_HOST_VIDEO=1 modules
 
 elf-audit:
 	@test -f vgpu_rs.ko || { echo "ERROR: vgpu_rs.ko missing; run 'make modules' first" >&2; exit 1; }
@@ -271,13 +301,18 @@ elf-audit:
 		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_fault_|fault_test|fault_inject' >&2; \
 		exit 1; \
 	fi
-	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>'; then \
-		echo "ELF AUDIT FAIL: fault parameter/modinfo found in production vgpu_rs.ko!" >&2; \
-		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>' >&2; \
+	@if readelf -sW vgpu_rs.ko | grep -Eiq 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn|lookup_address|msi_create_parent_irq_domain'; then \
+		echo "ELF AUDIT FAIL: opt-in host-video symbol/hook found in default production vgpu_rs.ko!" >&2; \
+		readelf -sW vgpu_rs.ko | grep -Ei 'vgpu_hv_optin_|register_kprobe|register_kretprobe|register_kmmio_probe|pci_alloc_host_bridge|vmap_pfn|lookup_address|msi_create_parent_irq_domain' >&2; \
 		exit 1; \
 	fi
-	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees'; then \
-		echo "ELF AUDIT FAIL: fault-injection string found in production vgpu_rs.ko .rodata!" >&2; \
+	@if readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Eiq 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb|host_video_autoprobe'; then \
+		echo "ELF AUDIT FAIL: fault or host-video parameter/modinfo found in production vgpu_rs.ko!" >&2; \
+		readelf -p .modinfo vgpu_rs.ko 2>/dev/null | grep -Ei 'fault_test|fault_inject|vgpu_fault|\<fault\>|host_video|host_vram_mb|host_video_autoprobe' >&2; \
+		exit 1; \
+	fi
+	@if readelf -p .rodata -p .rodata.str1.1 -p .rodata.str1.8 vgpu_rs.ko 2>/dev/null | grep -Eiq 'vgpu_rs_fault_test|post_seal_toctou|pf_stop_suppress|shadow_exhaust|unmap_during_prep|scrub_readback_fail|force_quarantine_close|ring_pressure|reconcile_fail|ambig_chan_alloc|pre_submit_cancel_alloc|partial_unmap_survived|unrelated_obj_frees|unrelated_root_frees|HOST_VIDEO Phase-|vgpu-disp-%04x|vgpu_rs_hv_hold'; then \
+		echo "ELF AUDIT FAIL: fault-injection or host-video string found in production vgpu_rs.ko .rodata!" >&2; \
 		exit 1; \
 	fi
 	@if [ "$(ARCH_HOST)" = "aarch64" ]; then \
@@ -294,7 +329,7 @@ elf-audit:
 			exit 1; \
 		fi; \
 	fi
-	@echo "=== ELF AUDIT PASS: production vgpu_rs.ko has 0 fault symbols, 0 fault params, 0 fault .rodata strings ==="
+	@echo "=== ELF AUDIT PASS: production vgpu_rs.ko has 0 fault/host-video C symbols, 0 kprobe/kmmio imports, 0 forbidden params/.rodata strings ==="
 	@if [ -f vgpu_rs_fault_test.ko ]; then \
 		if ! readelf -sW vgpu_rs_fault_test.ko | grep -q 'vgpu_fault_test_init'; then \
 			echo "ELF AUDIT FAIL: positive control failed (vgpu_fault_test_init missing in vgpu_rs_fault_test.ko)!" >&2; \
@@ -302,9 +337,27 @@ elf-audit:
 		fi; \
 		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_fault_test.ko contains vgpu_fault_test_init ==="; \
 	fi
+	@if [ -f vgpu_rs_host_video.ko ]; then \
+		if ! readelf -sW vgpu_rs_host_video.ko | grep -q 'vgpu_hv_optin_init'; then \
+			echo "ELF AUDIT FAIL: positive control failed (vgpu_hv_optin_init missing in vgpu_rs_host_video.ko)!" >&2; \
+			exit 1; \
+		fi; \
+		if ! readelf -sW vgpu_rs_host_video.ko | grep -q 'pci_alloc_host_bridge' || \
+		   ! readelf -sW vgpu_rs_host_video.ko | grep -q 'vmap'; then \
+			echo "ELF AUDIT FAIL: positive control failed (Phase-2/3 PCI/vmap imports missing in vgpu_rs_host_video.ko)!" >&2; \
+			exit 1; \
+		fi; \
+		if ! readelf -p .modinfo vgpu_rs_host_video.ko 2>/dev/null | grep -q 'parm=host_video:'; then \
+			echo "ELF AUDIT FAIL: positive control failed (host_video param missing in vgpu_rs_host_video.ko)!" >&2; \
+			exit 1; \
+		fi; \
+		echo "=== ELF AUDIT POSITIVE CONTROL PASS: vgpu_rs_host_video.ko contains vgpu_hv_optin_init + pci_alloc_host_bridge + vmap + host_video param ==="; \
+	fi
 
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
-	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd vgpu_rs_fault_test.ko
+	rm -f vgpu_rs_rust.o_shipped vgpu_rs_rust.check.o .vgpu_rs_rust.o.cmd \
+		vgpu_rs_fault_test.ko vgpu_rs_fault_test.o vgpu_rs_fault_test.mod* \
+		vgpu_rs_host_video.ko vgpu_rs_host_video.o vgpu_rs_host_video.mod* vgpu_rs_hv_optin.o
 
-.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules elf-audit clean
+.PHONY: rust-obj rust-obj-check rust-obj-check-negatives modules fault-test-modules host-video-modules elf-audit clean

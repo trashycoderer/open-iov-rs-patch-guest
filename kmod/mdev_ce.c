@@ -124,6 +124,7 @@ void mdev_detach_chan_shadow_locked(struct vgpu_rs_mdev *m,
 	struct vgpu_ce_shadow_chan *sc;
 
 	lockdep_assert_held(&m->chan_lock);
+	lockdep_assert_held(&m->pt_lock);
 	if (!ch || !ch->shadow)
 		return;
 	sc = ch->shadow;
@@ -228,6 +229,7 @@ void mdev_dispose_all_shadows_locked(struct vgpu_rs_mdev *m,
 	u32 ci;
 
 	lockdep_assert_held(&m->chan_lock);
+	lockdep_assert_held(&m->pt_lock);
 	for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 		if (m->chans[ci].shadow)
 			mdev_detach_chan_shadow_locked(m, &m->chans[ci], allow_dma_release);
@@ -1377,6 +1379,9 @@ bool mdev_translate_ce_gpfifo(struct vgpu_rs_mdev *m, struct vgpu_guest_chan *ch
 		u32 gpe[2] = { 0, 0 };
 		u64 pb_va;
 		u32 dw;
+
+		if ((steps & 31u) == 31u)
+			cond_resched();
 
 		if (mdev_ce_rw_va(m, ch, ch->gp_offset + (u64)cur * 8ULL, gpe, 8, false)) {
 			pr_warn_ratelimited("vgpu_rs[vm%u]: CE guard fail: gpe read va=0x%llx cur=%u\n",

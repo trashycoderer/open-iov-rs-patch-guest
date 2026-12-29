@@ -45,6 +45,14 @@ jobs:
       - name: Validate shell scripts syntax
         run: bash -n scripts/*.sh
 
+      - name: Run shell, Python, and DKMS packaging self-tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rpm
+          bash scripts/test-probe.sh
+          bash scripts/test-live-compute-bench.sh
+          bash scripts/test-dkms-packaging.sh
+          python3 -m py_compile scripts/extract_gb20b_bundle.py
+
       - name: Install nightly Rust toolchain (no_std staticlib)
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -62,8 +70,23 @@ jobs:
           set -euo pipefail
           readelf -h kmod/vgpu_rs_rust.o_shipped | tee /tmp/rust_elf.txt
           grep -Fq "${{ matrix.elf_machine }}" /tmp/rust_elf.txt
+          if [[ "${{ matrix.arch }}" == "aarch64" ]]; then
+            tmp="$(mktemp -d)"
+            trap 'rm -rf "$tmp"' EXIT
+            objdump -d kmod/vgpu_rs_rust.o_shipped > "$tmp/dis.s"
+            awk '/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/ {
+                sub(/^[[:space:]]+[0-9a-f]+:[[:space:]]+[0-9a-f]+[[:space:]]+/, "");
+                sub(/[0-9a-f]+[[:space:]]+<[^>]*>/, "");
+                sub(/<[^>]*>/, ""); sub(/\/\/.*/, ""); print
+              }' "$tmp/dis.s" > "$tmp/clean.s"
+            if grep -Eq '\b([xw]18|[bhsdqvz]([0-9]|[12][0-9]|3[01])|p([0-9]|1[0-5])|fpsr|fpcr|fmov|fadd|fsub|fmul|fdiv|fcmp|fcvt|scvtf|ucvtf)\b' "$tmp/clean.s"; then
+              echo "ERROR: forbidden ARM64 x18 or FP/SIMD instruction in kmod/vgpu_rs_rust.o_shipped!" >&2
+              exit 1
+            fi
+            echo "OK: aarch64 vgpu_rs_rust.o_shipped has 0 x18/FP/SIMD instructions"
+          fi
 
-      - name: Package DKMS source bundle
+      - name: Package DKMS tarball, .deb, and .rpm
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
@@ -73,50 +96,28 @@ jobs:
           OUT_DIR="dist"
 
           rm -rf "${OUT_DIR}" "${PKG_DIR}"
-          mkdir -p "${OUT_DIR}" "${PKG_DIR}/include" "${PKG_DIR}/scripts"
+          mkdir -p "${OUT_DIR}"
 
-          sed -E "s/^PACKAGE_VERSION=.*/PACKAGE_VERSION=\"${VER}\"/" kmod/dkms.conf > "${PKG_DIR}/dkms.conf"
-          cp kmod/Kbuild "${PKG_DIR}/"
-          cp \
-            kmod/vgpu_rs_kmod.c \
-            kmod/vgpu_rs_ce_scrub.c \
-            kmod/mdev_compat.c \
-            kmod/mdev_compat.h \
-            kmod/mdev_vfio.c \
-            kmod/mdev_mmu.c \
-            kmod/mdev_ce.c \
-            kmod/mdev_rpc.c \
-            kmod/mdev_bar.c \
-            kmod/vgpu_rs_ce_shadow.c \
-            kmod/vgpu_rs_kmod.h \
-            kmod/vgpu_rs_mdev_internal.h \
-            kmod/vgpu_rs_ce_shadow.h \
-            kmod/vgpu_rs_fault_test.h \
-            kmod/vgpu_rs_rust.o_shipped \
-            "${PKG_DIR}/"
-          cp include/vgpu_rs.h "${PKG_DIR}/vgpu_rs.h"
-          cp include/vgpu_rs.h "${PKG_DIR}/include/vgpu_rs.h"
-          cp scripts/vgpu-rs-ctl.sh "${PKG_DIR}/scripts/vgpu-rs-ctl.sh"
-          cp scripts/probe-gpu.sh "${PKG_DIR}/scripts/probe-gpu.sh"
-          chmod +x "${PKG_DIR}/scripts/vgpu-rs-ctl.sh" "${PKG_DIR}/scripts/probe-gpu.sh"
-          cp LICENSE README.md "${PKG_DIR}/"
-
-          # Verify no fault-injection C source snuck into the production DKMS tarball
-          test ! -e "${PKG_DIR}/vgpu_rs_fault_hooks.c"
-
-          # Verify EVERY object listed in Kbuild's production vgpu_rs-y has its matching
-          # source (.c) or prebuilt object (.o_shipped) inside the DKMS bundle!
-          for obj in $(awk -F':=' '/^vgpu_rs-y/{print $2}' kmod/Kbuild); do
-            base="${obj%.o}"
-            if [[ ! -f "${PKG_DIR}/${base}.c" && ! -f "${PKG_DIR}/${base}.o_shipped" ]]; then
-              echo "ERROR: Kbuild production object ${obj} missing source/prebuilt in DKMS bundle!" >&2
-              exit 1
-            fi
-          done
+          bash packaging/dkms/stage-sources.sh \
+            "${PWD}" "${VER}" "${PWD}/kmod/vgpu_rs_rust.o_shipped" "${PKG_DIR}"
 
           TARBALL="${OUT_DIR}/vgpu_rs-${VER}-${ARCH}-dkms.tar.gz"
           tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${TARBALL}" "${PKG_DIR}"
           cp kmod/vgpu_rs_rust.o_shipped "${OUT_DIR}/vgpu_rs_rust-${VER}-${ARCH}.o_shipped"
+
+          bash packaging/dkms/build-deb.sh \
+            --version "${VER}" \
+            --arch "${ARCH}" \
+            --rust-obj "${PWD}/kmod/vgpu_rs_rust.o_shipped" \
+            --out "${OUT_DIR}"
+
+          bash packaging/dkms/build-rpm.sh \
+            --version "${VER}" \
+            --arch "${ARCH}" \
+            --rust-obj "${PWD}/kmod/vgpu_rs_rust.o_shipped" \
+            --out "${OUT_DIR}"
+
+          ls -lh "${OUT_DIR}/"
 
       - name: Upload arch DKMS bundle
         uses: actions/upload-artifact@v4
@@ -146,10 +147,10 @@ jobs:
           (
             cd dist
             sha256sum \
-              "vgpu_rs-${VER}-x86_64-dkms.tar.gz" \
-              "vgpu_rs_rust-${VER}-x86_64.o_shipped" \
-              "vgpu_rs-${VER}-aarch64-dkms.tar.gz" \
-              "vgpu_rs_rust-${VER}-aarch64.o_shipped" > SHA256SUMS
+              *.tar.gz \
+              *.o_shipped \
+              *.deb \
+              *.rpm > SHA256SUMS
           )
           cat dist/SHA256SUMS
 
@@ -209,10 +210,10 @@ jobs:
 
           gh release create "${TAG}" \
             --repo "${GITHUB_REPOSITORY}" \
-            "dist/vgpu_rs-${VER}-x86_64-dkms.tar.gz" \
-            "dist/vgpu_rs_rust-${VER}-x86_64.o_shipped" \
-            "dist/vgpu_rs-${VER}-aarch64-dkms.tar.gz" \
-            "dist/vgpu_rs_rust-${VER}-aarch64.o_shipped" \
+            dist/*.tar.gz \
+            dist/*.o_shipped \
+            dist/*.deb \
+            dist/*.rpm \
             dist/SHA256SUMS \
             --title "open-iov-rs ${TAG}" \
             --notes-file /tmp/release_notes.md \

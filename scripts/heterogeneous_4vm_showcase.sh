@@ -3,8 +3,10 @@
 # vm1..vm4 on a single RTX 3090 GA102 (4x pci-4g) and capture visual + metric evidence.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KEY="/tmp/vgpu-rs-vm/id_ed25519"
-SSH_OPTS="-n -i $KEY -o StrictHostKeyChecking=no -o ConnectTimeout=5"
+SSH_OPTS=(-n -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5)
 OUT_DIR="/tmp/vgpu-rs-reel"
 mkdir -p "$OUT_DIR"
 
@@ -138,7 +140,8 @@ int main(void) {
     const int W = 1280, H = 720, FRAMES = 120;
     size_t bytes = (size_t)W * H * 3;
     uint8_t *d_img = NULL, *h_img = (uint8_t *)malloc(bytes);
-    cudaMalloc(&d_img, bytes);
+    if (!h_img) { fprintf(stderr, "malloc failed\n"); return 1; }
+    if (cudaMalloc(&d_img, bytes) != cudaSuccess) { fprintf(stderr, "cudaMalloc failed\n"); free(h_img); return 1; }
     dim3 blk(16, 16), grd((W + 15) / 16, (H + 15) / 16);
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
@@ -148,8 +151,11 @@ int main(void) {
     cudaEventRecord(e1);
     cudaEventSynchronize(e1);
     float ms = 0; cudaEventElapsedTime(&ms, e0, e1);
-    cudaMemcpy(h_img, d_img, bytes, cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(h_img, d_img, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        fprintf(stderr, "cudaMemcpy failed\n"); cudaFree(d_img); free(h_img); return 1;
+    }
     FILE *fp = fopen("/tmp/vm1_raytrace.ppm", "wb");
+    if (!fp) { fprintf(stderr, "fopen failed\n"); cudaFree(d_img); free(h_img); return 1; }
     fprintf(fp, "P6\n%d %d\n255\n", W, H);
     fwrite(h_img, 1, bytes, fp);
     fclose(fp);
@@ -454,11 +460,15 @@ int main(void) {
     const int W = 1280, H = 720;
     size_t ib = (size_t)W * H * 3;
     uint8_t *d_img = NULL, *h_img = (uint8_t *)malloc(ib);
-    cudaMalloc(&d_img, ib);
+    if (!h_img) { fprintf(stderr, "malloc failed\n"); return 1; }
+    if (cudaMalloc(&d_img, ib) != cudaSuccess) { fprintf(stderr, "cudaMalloc failed\n"); free(h_img); return 1; }
     dim3 blk(16, 16), grd((W+15)/16, (H+15)/16);
     julia_kernel<<<grd, blk>>>(d_img, W, H);
-    cudaMemcpy(h_img, d_img, ib, cudaMemcpyDeviceToHost);
+    if (cudaMemcpy(h_img, d_img, ib, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        fprintf(stderr, "cudaMemcpy failed\n"); cudaFree(d_img); free(h_img); return 1;
+    }
     FILE *fp = fopen("/tmp/vm4_julia.ppm", "wb");
+    if (!fp) { fprintf(stderr, "fopen failed\n"); cudaFree(d_img); free(h_img); return 1; }
     fprintf(fp, "P6\n%d %d\n255\n", W, H);
     fwrite(h_img, 1, ib, fp);
     fclose(fp);
@@ -467,9 +477,15 @@ int main(void) {
     /* 2. Pinned 128 MiB H2D -> GPU transform -> D2H verified pipeline */
     const size_t N = (128ULL << 20) / 4;
     uint32_t *h_src = NULL, *h_dst = NULL, *d_buf = NULL;
-    cudaMallocHost(&h_src, N * 4);
-    cudaMallocHost(&h_dst, N * 4);
-    cudaMalloc(&d_buf, N * 4);
+    if (cudaMallocHost(&h_src, N * 4) != cudaSuccess ||
+        cudaMallocHost(&h_dst, N * 4) != cudaSuccess ||
+        cudaMalloc(&d_buf, N * 4) != cudaSuccess) {
+        fprintf(stderr, "DMA buffer allocation failed\n");
+        if (d_buf) cudaFree(d_buf);
+        if (h_dst) cudaFreeHost(h_dst);
+        if (h_src) cudaFreeHost(h_src);
+        return 1;
+    }
     for (size_t i = 0; i < N; i += 1021) h_src[i] = (uint32_t)(i * 2654435761u);
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     const uint32_t KEY = 0xA5A55A5Au;
@@ -596,7 +612,7 @@ PIDS=()
 
 # VM1: CUDA 4x-SSAA 3D Raytracer + cuBLAS FP16/FP32
 (
-  out=$(ssh $SSH_OPTS -p 2291 root@127.0.0.1 "
+  out=$(ssh "${SSH_OPTS[@]}" -p 2291 root@127.0.0.1 "
     /usr/local/bin/cuda_raytrace &&
     convert /tmp/vm1_raytrace.ppm -gravity NorthWest -fill white -undercolor '#000000A0' -pointsize 24 -annotate +18+16 ' VM1: CUDA 3D Raytracer (1280x720 4xSSAA) + cuBLAS Tensor Cores | RTX 3090 pci-4g ' /tmp/reel_vm1.png &&
     /usr/local/bin/gpu_compute_bench
@@ -608,7 +624,7 @@ PIDS+=($!)
 
 # VM2: Google Chrome Hardware WebGL 2.0 3D Torus Knot
 (
-  out=$(ssh $SSH_OPTS -p 2292 root@127.0.0.1 '
+  out=$(ssh "${SSH_OPTS[@]}" -p 2292 root@127.0.0.1 '
     google-chrome --headless=new --no-sandbox --disable-gpu-sandbox \
       --use-gl=angle --use-angle=gl-egl --enable-webgl --ignore-gpu-blocklist \
       --window-size=1280,720 --virtual-time-budget=3500 \
@@ -623,7 +639,7 @@ PIDS+=($!)
 
 # VM3: Real Vulkan 1.4.1.0 RTX 3090 VRAM Engine + OpenGL 4.6 3D
 (
-  out=$(ssh $SSH_OPTS -p 2293 root@127.0.0.1 '
+  out=$(ssh "${SSH_OPTS[@]}" -p 2293 root@127.0.0.1 '
     /usr/local/bin/vk14_bench &&
     convert /tmp/vm1_opengl46.ppm -gravity NorthWest -fill white -undercolor "#000000A0" -pointsize 24 -annotate +18+16 " VM3: Vulkan 1.4.303 + OpenGL 4.6 Hardware 3D | RTX 3090 pci-4g " /tmp/reel_vm3.png &&
     /usr/local/bin/gpu_compute_bench
@@ -635,7 +651,7 @@ PIDS+=($!)
 
 # VM4: NVENC 13.0 Hardware Video Encoder + 3-Process Concurrent CUDA + Pinned PCIe DMA Pipeline
 (
-  out=$(ssh $SSH_OPTS -p 2294 root@127.0.0.1 '
+  out=$(ssh "${SSH_OPTS[@]}" -p 2294 root@127.0.0.1 '
     /usr/local/bin/nvenc_probe &
     P_NV=$!
     /usr/local/bin/cuda_julia_dma &
@@ -654,11 +670,11 @@ for p in "${PIDS[@]}"; do wait "$p"; done
 
 echo "--- Stage 3: Collecting rendered PNGs + Host Verification ---"
 for i in 1 2 3 4; do
-  scp -q -i "$KEY" -o StrictHostKeyChecking=no -P $((2290+i)) "root@127.0.0.1:/tmp/reel_vm${i}.png" "$OUT_DIR/reel_vm${i}.png"
+  scp -q -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -P $((2290+i)) "root@127.0.0.1:/tmp/reel_vm${i}.png" "$OUT_DIR/reel_vm${i}.png"
 done
 ls -lh "$OUT_DIR"/reel_vm*.png
 
 echo "--- Host Operator Status ---"
-/tmp/vgpu-rs-build/scripts/vgpu-rs-ctl.sh status
+"${ROOT_DIR}/scripts/vgpu-rs-ctl.sh" status
 echo "--- Host dmesg fault check ---"
 dmesg | grep -E "DIAG_FAULT|MMU Fault|BLOCKED DOORBELL|CE guard|rc=-110|rc=-131|timeout" || echo "CLEAN: 0 host faults/blocks/timeouts"

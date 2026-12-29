@@ -165,8 +165,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         r matches Ga102PdeTarget::Sys(pa) ==> (
             !entry_valid_spec(entry)
                 && spec_pde_ap(entry) == Some(Ap::Sys)
-                && ((!is_big_pt && (pa & 0xfffu64) == 0u64)
-                    || (is_big_pt && (pa & 0xffu64) == 0u64))
+                && ((!is_big_pt
+                    && pa == (((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64)
+                    && (pa & 0xfffu64) == 0u64)
+                    || (is_big_pt
+                        && pa == (((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64)
+                        && (pa & 0xffu64) == 0u64))
         ),
 {
     if entry_valid(entry) {
@@ -194,12 +198,12 @@ pub fn decode_ga102_pde(entry: u64, is_big_pt: bool) -> (r: Ga102PdeTarget)
         },
         Some(Ap::Sys) => {
             let pa = if is_big_pt {
-                ((entry >> 4) & 0x0fff_ffff_ffffu64) << 8
+                ((entry >> 4) & 0x0000_ffff_ffff_ffffu64) << 8
             } else {
                 ((entry >> 8) & 0x0fff_ffff_ffffu64) << 12
             };
             proof {
-                assert(((((entry >> 4u64) & 0x0fff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
+                assert(((((entry >> 4u64) & 0x0000_ffff_ffff_ffffu64) << 8u64) & 0xffu64) == 0u64) by (bit_vector);
                 assert(((((entry >> 8u64) & 0x0fff_ffff_ffffu64) << 12u64) & 0xfffu64) == 0u64) by (bit_vector);
             }
             Ga102PdeTarget::Sys(pa)
@@ -698,9 +702,85 @@ pub fn propagate_child_dirty_chain(
     }
 }
 
-/// Full-avalanche 64-bit hash over a slice of `u64` entries (used for PT dirty-skip).
-/// Mixes high bits downward on every word so high-byte changes (such as `KIND` in
-/// bits `[63:56]`) spread across all 64 bits rather than remaining trapped in 8 bits.
+/// Single SipHash quarter/half-round step (wrapping arithmetic, panic-never).
+#[allow(clippy::manual_rotate)]
+fn sipround(v0: u64, v1: u64, v2: u64, v3: u64) -> (u64, u64, u64, u64) {
+    let mut a = v0.wrapping_add(v1);
+    let mut b = ((v1 << 13) | (v1 >> 51)) ^ a;
+    a = (a << 32) | (a >> 32);
+    let mut c = v2.wrapping_add(v3);
+    let mut d = ((v3 << 16) | (v3 >> 48)) ^ c;
+    a = a.wrapping_add(d);
+    d = ((d << 21) | (d >> 43)) ^ a;
+    c = c.wrapping_add(b);
+    b = ((b << 17) | (b >> 47)) ^ c;
+    c = (c << 32) | (c >> 32);
+    (a, b, c, d)
+}
+
+/// Verus-verified keyed SipHash-2-4 PRF over a slice of `u64` page-table entries
+/// with an explicit domain separator (eliminates guest-crafted hash collisions
+/// in BAR1 and VAS dirty-skip caches).
+pub fn siphash24_u64s(k0: u64, k1: u64, domain: u64, entries: &[u64]) -> u64 {
+    let mut v0: u64 = 0x736f_6d65_7073_6575u64 ^ k0;
+    let mut v1: u64 = 0x646f_7261_6e64_6f6du64 ^ k1;
+    let mut v2: u64 = 0x6c79_6765_6e65_7261u64 ^ k0;
+    let mut v3: u64 = 0x7465_6462_7974_6573u64 ^ k1;
+
+    // Absorb domain separator word.
+    v3 ^= domain;
+    let (a0, a1, a2, a3) = sipround(v0, v1, v2, v3);
+    let (b0, b1, b2, b3) = sipround(a0, a1, a2, a3);
+    v0 = b0 ^ domain;
+    v1 = b1;
+    v2 = b2;
+    v3 = b3;
+
+    let mut i: usize = 0;
+    while i < entries.len()
+        invariant
+            i <= entries@.len(),
+        decreases entries@.len() - i,
+    {
+        let m = entries[i];
+        v3 ^= m;
+        let (r0, r1, r2, r3) = sipround(v0, v1, v2, v3);
+        let (s0, s1, s2, s3) = sipround(r0, r1, r2, r3);
+        v0 = s0 ^ m;
+        v1 = s1;
+        v2 = s2;
+        v3 = s3;
+        i += 1;
+    }
+
+    // Final length/domain block.
+    let last: u64 = ((entries.len() as u64) << 56) ^ (entries.len() as u64);
+    v3 ^= last;
+    let (c0, c1, c2, c3) = sipround(v0, v1, v2, v3);
+    let (d0, d1, d2, d3) = sipround(c0, c1, c2, c3);
+    v0 = d0 ^ last;
+    v1 = d1;
+    v2 = d2 ^ 0xffu64;
+    v3 = d3;
+
+    // 4 finalization rounds.
+    let (e0, e1, e2, e3) = sipround(v0, v1, v2, v3);
+    let (f0, f1, f2, f3) = sipround(e0, e1, e2, e3);
+    let (g0, g1, g2, g3) = sipround(f0, f1, f2, f3);
+    let (h0, h1, h2, h3) = sipround(g0, g1, g2, g3);
+    h0 ^ h1 ^ h2 ^ h3
+}
+
+/// Keyed SipHash-2-4 cache tag guaranteed non-zero (`0` is reserved for "uncached").
+pub fn siphash24_u64s_tag_nonzero(k0: u64, k1: u64, domain: u64, entries: &[u64]) -> (r: u64)
+    ensures
+        r != 0u64,
+{
+    let h = siphash24_u64s(k0, k1, domain, entries);
+    if h == 0u64 { 1u64 } else { h }
+}
+
+/// Legacy unkeyed 64-bit hash retained only for backwards-compatible unit callers.
 pub fn fnv1a_u64s(entries: &[u64]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325u64;
     let mut i: usize = 0;

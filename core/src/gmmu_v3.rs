@@ -1041,17 +1041,21 @@ pub fn v3_build_vid_leaf_aligned(
 }
 
 /// Sanitize a guest VER3 `SYS_MEM` leaf (`SYS_COH` or `SYS_NCOH`) targeting
-/// IOMMU-mapped host DMA address `hdma`.
+/// IOMMU-mapped host DMA address `hdma`, optionally forcing `PCF[0]`
+/// (`V3_PTE_PCF_UNCACHED_BIT`, bit 3) for discrete PCIe Blackwell (`GB202`)
+/// L2 coherency with host CPU writes to guest RAM semaphores/page tables.
 ///
 /// Proves:
 /// - Accepts only valid `SYS_COH (2)` or `SYS_NCOH (3)` leaves (PEER refused).
 /// - Requires `leaf_bytes ∈ {4K, 64K, 2M}`, `hdma` aligned to `leaf_bytes`, and
 ///   `hdma <= V3_SYS_ADDR_MASK`.
 /// - ALWAYS clears `PRIV` (`V3_PTE_PCF_PRIV_BIT`, bit 4) and sanitizes `KIND`.
-pub fn v3_build_sys_leaf_sanitized(
+/// - When `force_uncached == true`, ALWAYS sets `V3_PTE_PCF_UNCACHED_BIT` (bit 3).
+pub fn v3_build_sys_leaf_sanitized_ex(
     gpte: u64,
     hdma: u64,
     leaf_bytes: u64,
+    force_uncached: bool,
 ) -> (r: Option<u64>)
     ensures
         !spec_leaf_size_ok(leaf_bytes) ==> r.is_none(),
@@ -1060,6 +1064,7 @@ pub fn v3_build_sys_leaf_sanitized(
                 && v3_bit0(hpte)
                 && spec_v3_pte_ap(hpte) == Some(Ap::Sys)
                 && (hpte & V3_PTE_PCF_PRIV_BIT) == 0u64
+                && (force_uncached ==> (hpte & V3_PTE_PCF_UNCACHED_BIT) != 0u64)
                 && spec_v3_addr4k(hpte, false) == hdma
                 && is_uncompressed_kind(spec_v3_pte_kind(hpte))
         ),
@@ -1082,10 +1087,12 @@ pub fn v3_build_sys_leaf_sanitized(
         return None;
     }
     let sk = sanitize_kind(v3_pte_kind(gpte)).kind;
-    // Preserve VALID, AP, UNCACHED, RO, NO_ATOMIC, ACD; unconditionally clear PRIV (bit 4)!
-    let base_bits = (gpte & 0xffu64) & !V3_PTE_PCF_PRIV_BIT;
+    // Preserve VALID, AP, RO, NO_ATOMIC, ACD; unconditionally clear PRIV (bit 4);
+    // force UNCACHED (bit 3) when `force_uncached` is requested (discrete GB202 PCIe).
+    let unc_bit: u64 = if force_uncached { V3_PTE_PCF_UNCACHED_BIT } else { 0u64 };
+    let base_bits = ((gpte & 0xffu64) & !V3_PTE_PCF_PRIV_BIT) | unc_bit;
     proof {
-        assert(V3_PTE_PCF_PRIV_BIT == 0x10u64) by (bit_vector);
+        assert(V3_PTE_PCF_PRIV_BIT == 0x10u64 && V3_PTE_PCF_UNCACHED_BIT == 0x08u64) by (bit_vector);
         assert((hdma & 0xfffu64) == 0u64) by (bit_vector)
             requires
                 (leaf_bytes == 0x1000u64 || leaf_bytes == 0x10000u64 || leaf_bytes == 0x200000u64),
@@ -1094,12 +1101,14 @@ pub fn v3_build_sys_leaf_sanitized(
         assert(
             (gpte & 1u64) != 0u64
                 && (((gpte >> 1u64) & 3u64) == 2u64 || ((gpte >> 1u64) & 3u64) == 3u64)
+                && (unc_bit == 0u64 || unc_bit == 0x08u64)
             ==> (
-                (((gpte & 0xffu64) & !0x10u64) & 1u64) != 0u64
-                && (((((gpte & 0xffu64) & !0x10u64) >> 1u64) & 3u64) == 2u64
-                    || ((((gpte & 0xffu64) & !0x10u64) >> 1u64) & 3u64) == 3u64)
-                && (((gpte & 0xffu64) & !0x10u64) & 0x000f_ffff_ffff_ff00u64) == 0u64
-                && (((gpte & 0xffu64) & !0x10u64) & 0x10u64) == 0u64
+                ((((gpte & 0xffu64) & !0x10u64) | unc_bit) & 1u64) != 0u64
+                && ((((((gpte & 0xffu64) & !0x10u64) | unc_bit) >> 1u64) & 3u64) == 2u64
+                    || (((((gpte & 0xffu64) & !0x10u64) | unc_bit) >> 1u64) & 3u64) == 3u64)
+                && ((((gpte & 0xffu64) & !0x10u64) | unc_bit) & 0x000f_ffff_ffff_ff00u64) == 0u64
+                && ((((gpte & 0xffu64) & !0x10u64) | unc_bit) & 0x10u64) == 0u64
+                && (unc_bit == 0x08u64 ==> ((((gpte & 0xffu64) & !0x10u64) | unc_bit) & 0x08u64) != 0u64)
             )
         ) by (bit_vector);
         lemma_v3_sys_leaf_bits(base_bits, hdma, sk);
@@ -1107,11 +1116,36 @@ pub fn v3_build_sys_leaf_sanitized(
         assert((sk & 0x0fu8) == sk) by (bit_vector) requires sk <= 6u8;
         assert(
             (base_bits & 0x10u64) == 0u64 && (hdma & 0xfffu64) == 0u64
-            ==> (((base_bits | (((sk as u64) & 0x0fu64) << 8u64) | hdma) & 0x10u64) == 0u64)
+            ==> (
+                (((base_bits | (((sk as u64) & 0x0fu64) << 8u64) | hdma) & 0x10u64) == 0u64)
+                && (((base_bits & 0x08u64) != 0u64)
+                    ==> (((base_bits | (((sk as u64) & 0x0fu64) << 8u64) | hdma) & 0x08u64) != 0u64))
+            )
         ) by (bit_vector);
     }
     let k = ((sk as u64) & 0x0fu64) << 8u64;
     Some(base_bits | k | hdma)
+}
+
+/// Sanitize a guest VER3 `SYS_MEM` leaf (`SYS_COH` or `SYS_NCOH`) targeting
+/// IOMMU-mapped host DMA address `hdma`, preserving guest `PCF[0]` caching bit.
+pub fn v3_build_sys_leaf_sanitized(
+    gpte: u64,
+    hdma: u64,
+    leaf_bytes: u64,
+) -> (r: Option<u64>)
+    ensures
+        !spec_leaf_size_ok(leaf_bytes) ==> r.is_none(),
+        r matches Some(hpte) ==> (
+            spec_leaf_size_ok(leaf_bytes)
+                && v3_bit0(hpte)
+                && spec_v3_pte_ap(hpte) == Some(Ap::Sys)
+                && (hpte & V3_PTE_PCF_PRIV_BIT) == 0u64
+                && spec_v3_addr4k(hpte, false) == hdma
+                && is_uncompressed_kind(spec_v3_pte_kind(hpte))
+        ),
+{
+    v3_build_sys_leaf_sanitized_ex(gpte, hdma, leaf_bytes, false)
 }
 
 /// **Astra C1 (BAR1 EPT — GMMU VER3) Theorem**: Translate a single guest VER3 VID

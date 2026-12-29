@@ -54,6 +54,7 @@ pub const CE_SHADOW_MAX_GPE_CAP: u32 = 4096u32;
 pub const CE_SHADOW_MAX_GUEST_GPE_CAP: u32 = 65_536u32;
 
 /// Lifecycle phase of the single in-progress (unpublished) transaction.
+#[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowPhase {
     /// No active unpublished transaction.

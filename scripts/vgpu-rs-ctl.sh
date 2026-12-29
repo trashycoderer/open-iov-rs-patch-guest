@@ -11,7 +11,11 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+    SCRIPT_SOURCE="$(readlink -f "${SCRIPT_SOURCE}" 2>/dev/null || printf '%s' "${SCRIPT_SOURCE}")"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${SCRIPT_SOURCE}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KMOD_DIR="${ROOT_DIR}/kmod"
 RUST_OBJ="${KMOD_DIR}/vgpu_rs_rust.o_shipped"
@@ -296,6 +300,34 @@ cmd_build() {
         esac
         shift
     done
+
+    if [[ ! -f "${KMOD_DIR}/Makefile" && -f "${ROOT_DIR}/dkms.conf" ]]; then
+        if [[ "${mode}" == "rust" ]]; then
+            die "DKMS package installs prebuilt vgpu_rs_rust.o_shipped; '--rust-only' requires a full git checkout."
+        fi
+        require_root
+        command -v dkms >/dev/null 2>&1 || die "dkms not found in PATH; install dkms to build from ${ROOT_DIR}."
+        local pkg_name pkg_ver kver
+        pkg_name="$(sed -nE 's/^PACKAGE_NAME="([^"]+)"/\1/p' "${ROOT_DIR}/dkms.conf" | head -n 1)"
+        pkg_ver="$(sed -nE 's/^PACKAGE_VERSION="([^"]+)"/\1/p' "${ROOT_DIR}/dkms.conf" | head -n 1)"
+        [[ -n "${pkg_name}" && -n "${pkg_ver}" ]] || die "Could not parse PACKAGE_NAME/PACKAGE_VERSION from ${ROOT_DIR}/dkms.conf."
+        kver="$(uname -r)"
+        if [[ -n "${KDIR:-}" ]]; then
+            local krel_file="${KDIR}/include/config/kernel.release"
+            [[ -r "${krel_file}" ]] || die "KDIR='${KDIR}' does not contain readable include/config/kernel.release."
+            kver="$(tr -d '\n\r ' < "${krel_file}")"
+        fi
+        info "Detected DKMS source tree (${ROOT_DIR}); rebuilding ${pkg_name}/${pkg_ver} for kernel ${kver} via dkms..."
+        local status_out
+        status_out="$(dkms status -m "${pkg_name}" -v "${pkg_ver}" 2>/dev/null || true)"
+        if [[ "${status_out}" != *"${pkg_ver}"* ]]; then
+            dkms add -m "${pkg_name}" -v "${pkg_ver}"
+        fi
+        dkms build -m "${pkg_name}" -v "${pkg_ver}" -k "${kver}"
+        dkms install -m "${pkg_name}" -v "${pkg_ver}" -k "${kver}" --force
+        info "Installed ${pkg_name}/${pkg_ver} for kernel ${kver} via dkms."
+        return 0
+    fi
 
     local make_args=(-C "${KMOD_DIR}")
     if [[ -n "${KDIR:-}" ]]; then
@@ -677,8 +709,8 @@ cmd_unload() {
     rmmod "${MOD_NAME}"
 
     local teardown_ok teardown_fail
-    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown CLEAN \(WPR2_HI=0x00000000' | tail -n 1 || true)"
-    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 (GB202 )?teardown FAILED' | tail -n 1 || true)"
+    teardown_ok="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x) )?teardown CLEAN \(WPR2_HI=0x00000000|M3\.1 GB20B teardown CLEAN \(RISCV_CPUCTL=' | tail -n 1 || true)"
+    teardown_fail="$(dmesg_since_line "${mark}" | grep -E 'M3\.1 ((GB202|TU10x|GB20B) )?teardown FAILED' | tail -n 1 || true)"
 
     if [[ -n "${teardown_ok}" ]]; then
         info "Verified clean GSP-RM teardown:"
@@ -687,7 +719,7 @@ cmd_unload() {
         printf '  %s\n' "${teardown_fail}" >&2
         die "GSP-RM teardown FAILED; check dmesg and reset/reboot host before reloading."
     else
-        die "Module unloaded, but expected 'M3.1 teardown CLEAN (WPR2_HI=0x00000000)' was NOT found in dmesg."
+        die "Module unloaded, but expected 'M3.1 [...] teardown CLEAN' was NOT found in dmesg."
     fi
 }
 

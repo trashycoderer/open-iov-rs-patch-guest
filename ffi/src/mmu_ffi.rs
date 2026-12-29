@@ -8,7 +8,7 @@ use core::mem::size_of;
 use core::ptr;
 use core::slice;
 
-use vgpu_core::gmmu_ga102::{Ga102PdeTarget, decode_ga102_pde};
+use vgpu_core::gmmu_ga102::{Ga102PdeTarget, decode_ga102_pde, siphash24_u64s};
 use vgpu_core::gmmu_v3::{
     V3PdeTarget, decode_v3_pde, v3_encode_vram_pde_big, v3_encode_vram_pde4k,
 };
@@ -177,6 +177,52 @@ pub struct VgpuBar1Scratch {
 #[unsafe(no_mangle)]
 pub extern "C" fn vgpu_bar1_scratch_size() -> usize {
     size_of::<VgpuBar1Scratch>()
+}
+
+/// Seed the per-boot 128-bit SipHash-2-4 key inside a caller-owned `VgpuBar1Scratch`.
+///
+/// # Safety
+/// `scratch` must be non-null, aligned, and exclusively owned for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_bar1_scratch_set_hash_key_v1(
+    scratch: *mut VgpuBar1Scratch,
+    k0: u64,
+    k1: u64,
+) -> i32 {
+    if scratch.is_null() || !scratch.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `scratch` validated non-null and aligned; writing `[u64; 2]` field.
+    let key_ptr = unsafe { &raw mut (*scratch).inner.hash_key };
+    // SAFETY: `key_ptr` is aligned and writable within caller-owned `VgpuBar1Scratch`.
+    unsafe {
+        ptr::write(key_ptr, [k0, k1]);
+    }
+    VGPU_OK
+}
+
+/// Keyed Verus-verified SipHash-2-4 PRF over `count` `u64` entries (bit-for-bit
+/// identical to `vas_table_hash_u64s` in `vgpu-hw`).
+///
+/// # Safety
+/// If `count > 0`, `entries` must be non-null, aligned, and readable for `count` `u64`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_siphash24_u64s_v1(
+    k0: u64,
+    k1: u64,
+    domain: u64,
+    entries: *const u64,
+    count: usize,
+) -> u64 {
+    if count == 0 {
+        return siphash24_u64s(k0, k1, domain, &[]);
+    }
+    if entries.is_null() || !entries.is_aligned() || count > 4096 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `entries` points to `count` aligned readable `u64`s.
+    let sl = unsafe { slice::from_raw_parts(entries, count) };
+    siphash24_u64s(k0, k1, domain, sl)
 }
 
 struct CBar1Ops {
@@ -356,6 +402,8 @@ pub struct VgpuVasPtInfoC {
     pub gcopy_valid: u32,
     pub hash_valid: u32,
     pub reserved_slot: i32,
+    pub reserved_slot_host_owned: u32,
+    pub pad: u32,
     pub last_hash: u64,
 }
 
@@ -425,6 +473,28 @@ pub extern "C" fn vgpu_vas_scratch_size() -> usize {
     size_of::<VgpuVasScratch>()
 }
 
+/// Seed the per-boot 128-bit SipHash-2-4 key inside a caller-owned `VgpuVasScratch`.
+///
+/// # Safety
+/// `scratch` must be non-null, aligned, and exclusively owned for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_vas_scratch_set_hash_key_v1(
+    scratch: *mut VgpuVasScratch,
+    k0: u64,
+    k1: u64,
+) -> i32 {
+    if scratch.is_null() || !scratch.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    // SAFETY: `scratch` validated non-null and aligned; writing `[u64; 2]` field.
+    let key_ptr = unsafe { &raw mut (*scratch).inner.hash_key };
+    // SAFETY: `key_ptr` is aligned and writable within caller-owned `VgpuVasScratch`.
+    unsafe {
+        ptr::write(key_ptr, [k0, k1]);
+    }
+    VGPU_OK
+}
+
 struct CVasOps {
     ctx: *mut c_void,
     pt_acquire: VgpuVasAcquireFn,
@@ -453,6 +523,8 @@ impl VasMirrorOps for CVasOps {
             gcopy_valid: 0,
             hash_valid: 0,
             reserved_slot: -1,
+            reserved_slot_host_owned: 0,
+            pad: 0,
             last_hash: 0,
         };
         // SAFETY: Caller guarantees `pt_acquire` and `ctx` remain valid.
@@ -479,6 +551,7 @@ impl VasMirrorOps for CVasOps {
             hash_valid: info.hash_valid != 0,
             last_hash: info.last_hash,
             reserved_slot: info.reserved_slot,
+            reserved_slot_host_owned: info.reserved_slot_host_owned != 0,
         })
     }
 

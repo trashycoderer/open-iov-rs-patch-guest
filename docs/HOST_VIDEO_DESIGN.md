@@ -77,3 +77,15 @@ Any host-video mechanism considered for `open-iov-rs` MUST preserve:
 3. **Phase 2 (Choose Native Host Display Path):**
    - **If unmodified stock host `nvidia.ko` + desktop + CUDA is the priority:** Implement a clean-room, dual-gated **Option D** (`hybrid_bar0` + software PCI root bridge + dedicated `vgsp-disp` kthread), routing all host BAR0/display-offset/VRAM checks through our Verus-verified Rust core.
    - **If minimal host TCB (zero `kprobes`/`kmmio`) is the priority:** Implement **Option C** (`vgpu_rs_drm` KMS-only scanout for physical HDMI/DP console + zero-copy VM framebuffer flip).
+
+---
+
+## 5. Implementation Status (Dual-Gated Opt-In Option D)
+
+- **Default production build (`make -C kmod modules` -> `vgpu_rs.ko`):** Option A headless default. `kmod/vgpu_rs_hv_optin.c` is excluded from Kbuild and DKMS packaging (`packaging/dkms/stage-sources.sh`), and `make -C kmod elf-audit` enforces zero `vgpu_hv_optin_*`, `register_kprobe`, `register_kretprobe`, `register_kmmio_probe`, `pci_alloc_host_bridge`, `vmap_pfn`, `msi_create_parent_irq_domain`, or `host_video*` symbols/parameters/strings in `vgpu_rs.ko`.
+- **Opt-in host-video build (`make -C kmod host-video-modules` -> `vgpu_rs_host_video.ko`):**
+  - Remains completely inert when loaded with default `host_video=0`.
+  - When explicitly enabled (`insmod vgpu_rs_host_video.ko bdf=... boot_gsp=1 hazard_ack=1 host_video=1 host_vram_mb=256`):
+    - **Phase 1:** Reserves a disjoint Verus `FbHeap` host display slice (`VGPU_HV_VM_ID=0xffff0001`) before `mdev_register_parent()`, physically CE-scrubbed on LIFO teardown.
+    - **Phase 2:** Constructs the Verus-classified 16 MiB Hybrid BAR0 (`vmap` shadow RAM + surgical x86_64 4 KiB PTE remap of strictly the 240 `NV_PDISP`/`NV_UDISP` pages in `[0x610000, 0x700000)` with verified `PG_LEVEL_4K` boundary guards across `[0x600000, 0x800000)`, zero x86 PAT conflicts, and zero uniprocessor `mmiotrace` dependency), arms x86_64 `kretprobe(__ioremap_caller)` / `kprobe(iounmap)` redirection, attaches a software hardirq MSI parent IRQ domain (`msi_create_parent_irq_domain` + `irq_work` -> `generic_handle_irq`), and registers virtual PCI root bridge `8000:00:00.0` (holding `driver_override="vgpu_rs_hv_hold"` by default unless `host_video_autoprobe=1`).
+    - **Phase 3:** Launches the dedicated `vgpu-disp` kthread enforcing Verus `vgpu_host_video_allow_disp_rpc_v1` and `vgpu_host_video_relocate_fb_v1` on every host display RPC and framebuffer surface, verified by an init-time live self-check.

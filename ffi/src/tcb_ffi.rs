@@ -12,6 +12,11 @@ use core::ptr;
 
 use vgpu_core::allowlist::is_foreign_root_handle;
 use vgpu_core::arch::{profile_engine_runlist_allowed, profile_from_id};
+use vgpu_core::host_video::{
+    HybridBar0PageKind, classify_hybrid_bar0_page, hybrid_bar0_needs_4k_guard,
+    is_host_display_alloc_class, is_host_display_ctrl, relocate_host_display_fb_offset,
+    validate_host_vram_size,
+};
 use vgpu_core::bar1_rebar::{
     BAR1_LEGACY_BASE_SLOT, BAR1_LEGACY_PD0_SLOTS, BAR1_LEGACY_SLOT_BYTES, BAR1_PD0_SPAN_BYTES,
     BAR1_REBAR_PD0_POOL_OFF, BAR1_REBAR_PT_BIG_BYTES, BAR1_REBAR_PT_SMALL_BYTES,
@@ -1279,4 +1284,84 @@ pub extern "C" fn vgpu_profile_engine_runlist_v1(
         is_nvdec != 0,
         is_nvenc != 0,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// 7. Opt-in Host Video Output (Option D) Verus-backed FFI
+// ---------------------------------------------------------------------------
+
+pub const VGPU_HV_BAR0_SHADOW_RAM: u32 = 0;
+pub const VGPU_HV_BAR0_DIRECT_DISPLAY: u32 = 1;
+pub const VGPU_HV_BAR0_TRAPPED_KMMIO: u32 = 2;
+pub const VGPU_HV_BAR0_OUT_OF_BOUNDS: u32 = 3;
+
+/// Classify a 4 KiB page in the Option-D hybrid BAR0 map.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_host_video_classify_bar0_page_v1(
+    offset: u32,
+    bar0_size: u32,
+    is_v3: u32,
+) -> u32 {
+    match classify_hybrid_bar0_page(offset, bar0_size, is_v3 != 0) {
+        HybridBar0PageKind::ShadowRam => VGPU_HV_BAR0_SHADOW_RAM,
+        HybridBar0PageKind::DirectPhysDisplay => VGPU_HV_BAR0_DIRECT_DISPLAY,
+        HybridBar0PageKind::TrappedKmmio => VGPU_HV_BAR0_TRAPPED_KMMIO,
+        HybridBar0PageKind::OutOfBounds => VGPU_HV_BAR0_OUT_OF_BOUNDS,
+    }
+}
+
+/// Returns `1` iff `offset` lies inside the 2 MiB `[0x600000, 0x800000)` guard
+/// window that must retain 4 KiB PTEs in `vmap_pfn` (Linux 7.5+ huge-PMD guard).
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_host_video_needs_4k_guard_v1(offset: u32) -> u32 {
+    u32::from(hybrid_bar0_needs_4k_guard(offset))
+}
+
+/// Validate a requested host display VRAM slice byte size against `usable_bytes`.
+/// Returns the validated byte size (non-zero, 2 MiB-aligned) or `0` on rejection.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_host_video_validate_vram_v1(req_bytes: u64, usable_bytes: u64) -> u64 {
+    validate_host_vram_size(req_bytes, usable_bytes).unwrap_or(0)
+}
+
+/// Validate and relocate a host display surface / ISO DMA offset `rel_off`
+/// of byte length `len` inside the host display `VramSlice`.
+///
+/// # Safety
+/// `out_phys` must be null or point to a valid aligned `u64`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vgpu_host_video_relocate_fb_v1(
+    slice_base: u64,
+    slice_size: u64,
+    rel_off: u64,
+    len: u64,
+    out_phys: *mut u64,
+) -> i32 {
+    if out_phys.is_null() || !out_phys.is_aligned() {
+        return VGPU_ERR_INVAL;
+    }
+    let slice = VramSlice {
+        base: slice_base,
+        size: slice_size,
+    };
+    let Some(phys) = relocate_host_display_fb_offset(slice, rel_off, len) else {
+        return VGPU_ERR_INVAL;
+    };
+    #[allow(unsafe_code)]
+    // SAFETY: `out_phys` validated non-null and aligned.
+    unsafe {
+        ptr::write(out_phys, phys);
+    }
+    VGPU_OK
+}
+
+/// Host-only display RM class (`is_ctrl == 0`) / control (`is_ctrl != 0`) allowlist.
+/// Returns `1` if permitted on the host-video client, `0` otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn vgpu_host_video_allow_disp_rpc_v1(is_ctrl: u32, id: u32) -> u32 {
+    if is_ctrl == 0 {
+        u32::from(is_host_display_alloc_class(id))
+    } else {
+        u32::from(is_host_display_ctrl(id))
+    }
 }

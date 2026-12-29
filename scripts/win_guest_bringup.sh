@@ -55,8 +55,20 @@ case "$AUDIO_MODE" in
 esac
 
 WIN_DIR="/tmp/vgpu-rs-vm/win"
-mkdir -p "$WIN_DIR/unattend"
+umask 077
+mkdir -p -m 700 "$WIN_DIR" "$WIN_DIR/unattend"
+chmod 700 "$WIN_DIR" "$WIN_DIR/unattend"
 cd "$WIN_DIR"
+
+if [[ -n "${WIN_ADMIN_PASS:-}" ]]; then
+  ADMIN_PASS="$WIN_ADMIN_PASS"
+else
+  ADMIN_PASS="$(python3 -c 'import secrets; print("Vg1!" + secrets.token_urlsafe(18))')"
+fi
+ADMIN_PASS_XML="$(python3 -c 'import sys, xml.sax.saxutils as x; print(x.escape(sys.argv[1]))' "$ADMIN_PASS")"
+rm -f "$WIN_DIR/admin_password.txt" "$WIN_DIR/unattend/autounattend.xml" "$WIN_DIR/unattend.iso"
+printf '%s\n' "$ADMIN_PASS" > "$WIN_DIR/admin_password.txt"
+chmod 600 "$WIN_DIR/admin_password.txt"
 
 # 1. Create autounattend.xml for UEFI GPT install of Windows Server 2022 Standard Desktop Experience (index 2)
 cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
@@ -123,12 +135,12 @@ cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
       </OOBE>
       <UserAccounts>
         <AdministratorPassword>
-          <Value>VgpuWin2026!</Value>
+          <Value>__ADMIN_PASS_XML__</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
       </UserAccounts>
       <AutoLogon>
-        <Password><Value>VgpuWin2026!</Value><PlainText>true</PlainText></Password>
+        <Password><Value>__ADMIN_PASS_XML__</Value><PlainText>true</PlainText></Password>
         <Enabled>true</Enabled>
         <LogonCount>5</LogonCount>
         <Username>Administrator</Username>
@@ -150,21 +162,31 @@ cat > "$WIN_DIR/unattend/autounattend.xml" <<'XML'
 </unattend>
 XML
 
-# Embed SSH public key so we can SSH passwordlessly into Windows Administrator!
-PUBKEY=$(cat /tmp/vgpu-rs-vm/id_ed25519.pub)
+python3 - "$WIN_DIR/unattend/autounattend.xml" "$ADMIN_PASS_XML" <<'PY'
+import sys
+path, pw = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    data = f.read()
+with open(path, "w", encoding="utf-8") as f:
+    f.write(data.replace("__ADMIN_PASS_XML__", pw))
+PY
+
+# Embed SSH public key safely via base64 so special characters cannot inject PowerShell.
+PUBKEY_B64="$(python3 -c 'import base64, sys; print(base64.b64encode(open(sys.argv[1], "rb").read().strip()).decode("ascii"))' /tmp/vgpu-rs-vm/id_ed25519.pub)"
 cat > "$WIN_DIR/unattend/bootstrap.ps1" <<PS1
 Start-Transcript -Path C:\bootstrap.log -Append
 try {
-    # Disable firewall on private/public for lab SSH
-    netsh advfirewall set allprofiles state off
     # Install OpenSSH Server capability (offline or online)
     Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue
     Start-Service sshd -ErrorAction SilentlyContinue
     Set-Service -Name sshd -StartupType Automatic -ErrorAction SilentlyContinue
+    # Scope firewall allowance strictly to inbound TCP/22 for OpenSSH instead of disabling all profiles
+    netsh advfirewall firewall add rule name="OpenSSH-Server-In-TCP" dir=in action=allow protocol=TCP localport=22
     # Configure authorized_keys for Administrator
     \$sshDir = "C:\ProgramData\ssh"
     New-Item -ItemType Directory -Force -Path \$sshDir | Out-Null
-    Set-Content -Path "\$sshDir\administrators_authorized_keys" -Value "$PUBKEY" -Encoding Ascii
+    \$pubKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String("$PUBKEY_B64"))
+    Set-Content -Path "\$sshDir\administrators_authorized_keys" -Value \$pubKey -Encoding Ascii
     icacls "\$sshDir\administrators_authorized_keys" /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F"
     # Restart sshd to ensure key auth picks up
     Restart-Service sshd -ErrorAction SilentlyContinue
@@ -177,7 +199,9 @@ try {
 Stop-Transcript
 PS1
 
+chmod 600 "$WIN_DIR/unattend/autounattend.xml" "$WIN_DIR/unattend/bootstrap.ps1"
 genisoimage -quiet -J -r -V UNATTEND -o "$WIN_DIR/unattend.iso" "$WIN_DIR/unattend"
+chmod 600 "$WIN_DIR/unattend.iso"
 rm -f "$WIN_DIR/win2022.qcow2" "$WIN_DIR/OVMF_VARS.fd" "$WIN_DIR/win.pid" "$WIN_DIR/mon.sock"
 qemu-img create -f qcow2 "$WIN_DIR/win2022.qcow2" 40G
 cp /usr/share/pve-edk2-firmware/OVMF_VARS_4M.fd "$WIN_DIR/OVMF_VARS.fd"

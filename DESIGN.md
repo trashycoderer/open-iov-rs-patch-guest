@@ -13,7 +13,7 @@ Give each discrete-FB VM a contiguous, 2 MiB-aligned slice of real VRAM (`[slice
 
 Because consumer GeForce GPUs have no SR-IOV and no stage-2 GPU MMU, isolation relies on four host-enforced boundaries:
 
-1. **Host-owned VAS & BAR1 page-table mirror:** Guest page tables are snapshotted and mirrored into host-owned tables (`hw/src/mdev_mmu.rs` + `kmod/mdev_mmu.c`, calling verified leaf/decoder/VA-hole primitives in `core/`). Every VID leaf is relocated and bounds-checked into the VM's `VramSlice`; every SYS leaf maps an IOMMU-pinned guest page; the host shadow VA hole `[0x60_0000_0000, 0x80_0000_0000)` and legacy `[4 GiB, 4.5 GiB)` hole are refused.
+1. **Host-owned VAS & BAR1 page-table mirror:** Guest page tables are snapshotted and mirrored into host-owned tables (`hw/src/mdev_mmu.rs` + `kmod/mdev_mmu.c`, calling verified leaf/decoder/VA-hole primitives in `core/`). Every VID leaf is relocated and bounds-checked into the VM's `VramSlice`; every SYS leaf maps an IOMMU-pinned guest page; the host shadow VA hole `[0x00FF_E000_0000, 0x0100_0000_0000)` and legacy `[4 GiB, 4.5 GiB)` hole are refused.
 2. **Host-owned channel control structures & privilege:** Channel instance blocks (`+0x200` PDB and `+0x2a0..+0x69f` subcontext PDBs) are protected from guest PRAMIN/BAR1/CE/BAR1-EPT writes; non-shadowed guest channels enforce `DENY_PHYSICAL_MODE_CE` and `DENY_AUTH_LEVEL_PRIV`.
 3. **Host-owned shadow Copy Engine (CE) mediation:** Physical-mode CE channels run on a host-owned circular shadow pushbuffer ring (`core/src/ce_shadow.rs`, `core/src/ce_precopy.rs`, `hw/src/mdev_ce.rs`, `kmod/mdev_ce.c`) with slice-bounded physical copy checks, monotonic PTE precopy validation, and completion semaphore retirement fences.
 4. **Deny-by-default GSP-RM RPC boundary:** Single host GSP-RM boot, emulated guest BAR0/GSP per VM, and allow-listed RM forwarding (`hw/src/mdev_rpc.rs`, `core/src/{allowlist,handles,rpc_med}.rs`) with `(VmId, Generation)` handle & doorbell-token translation and disjoint per-VM `chid`/`upg` banks.
@@ -22,9 +22,9 @@ Because consumer GeForce GPUs have no SR-IOV and no stage-2 GPU MMU, isolation r
 
 | Layer | LoC | Role & Verification Status |
 | :--- | ---: | :--- |
-| **`core/` (`vgpu-core`)** | 14,523 | `#![no_std]`, `#![forbid(unsafe_code)]`, **Verus-verified** (`780` verified, `0` errors, `0` `assume`/`admit`/`external_body`, **17/17 modules live-wired**) isolation primitives and sequential state machines (`arch`, `fbheap`, `handles`, `bar1_rebar`, `release`, `submission`, `ce_shadow`, `ce_precopy`, `gmmu`, `leaf`, `gmmu_ga102`, `gmmu_v3`, `rpc_med`, `allowlist`, `types`, `kind`, `range`). |
-| **`hw/` (`vgpu-hw`)** | 23,957 | `#![no_std]`, `#![forbid(unsafe_code)]`, **unverified Rust** — chip detection, firmware/VBIOS/FMC parsers, host boot/teardown FSMs (`tu102`, `ga102`, `gb202`, `gb10`), guest emulated BAR0/GSP, RPC codec/mediator (`mdev_rpc`), unified V2/V3 VAS & BAR1 mirror engine (`mdev_mmu`), and CE shadow scanner (`mdev_ce`). |
-| **`ffi/` (`vgpu-ffi`) + `staticlib/`** | 13,358 | `unsafe` C ABI (`include/vgpu_rs.h`, `176` `extern "C"` exports). **Kani-checked** (`43` harnesses covering `85/85` `TCB_SYMS` and `117/176` total exports). Compiled into `kmod/vgpu_rs_rust.o_shipped` with `panic-never` ELF relocation verification on all `85` `TCB_SYMS` (`x86_64` and `aarch64`). |
+| **`core/` (`vgpu-core`)** | ~15k | `#![no_std]`, `#![forbid(unsafe_code)]`, **Verus-verified** (`817` verified, `0` errors, `0` `assume`/`admit`/`external_body`, **18/18 modules live-wired**) isolation primitives and sequential state machines (`arch`, `fbheap`, `handles`, `bar1_rebar`, `release`, `submission`, `ce_shadow`, `ce_precopy`, `gmmu`, `leaf`, `gmmu_ga102`, `gmmu_v3`, `rpc_med`, `allowlist`, `host_video`, `types`, `kind`, `range`). |
+| **`hw/` (`vgpu-hw`)** | ~24k | `#![no_std]`, `#![forbid(unsafe_code)]`, **unverified Rust** — chip detection, firmware/VBIOS/FMC parsers, host boot/teardown FSMs (`tu102`, `ga102`, `gb202`, `gb10`), guest emulated BAR0/GSP, RPC codec/mediator (`mdev_rpc`), unified V2/V3 VAS & BAR1 mirror engine (`mdev_mmu`), and CE shadow scanner (`mdev_ce`). |
+| **`ffi/` (`vgpu-ffi`) + `staticlib/`** | ~13.5k | `unsafe` C ABI (`include/vgpu_rs.h`, `184` `extern "C"` exports). **Kani-checked** (`45` harnesses covering `113/129` `TCB_SYMS` and `122/184` total exports). Compiled into `kmod/vgpu_rs_rust.o_shipped` with `panic-never` ELF relocation verification on all `129` `TCB_SYMS` (`x86_64` and `aarch64`). |
 | **`kmod/` (`vgpu_rs.ko`)** | 22,273 | **Unverified Linux kernel C** (`vgpu_rs_kmod.c`, `mdev_vfio.c`, `mdev_mmu.c`, `mdev_ce.c`, `mdev_rpc.c`, `mdev_bar.c`, `vgpu_rs_ce_shadow.c`, `mdev_compat.c`) — VFIO-mdev lifecycle, locking (`unmap_lock -> chan_lock -> pt_lock -> pin_lock`), IOMMU pinning & `dma_unmap` revocation, PRAMIN/BAR1 trapping, GB10 0FB VAS fast-verify, and DKMS packaging. |
 
 ## Verification Scope & Environmental Assumptions
@@ -38,7 +38,8 @@ See **[`docs/VERIFICATION_SCOPE.md`](docs/VERIFICATION_SCOPE.md)** for the full 
 CI (`.github/workflows/ci.yml`) enforces the core checks on every PR and push to `main`:
 1. `cargo test --locked` (unit + integration tests)
 2. `cargo clippy --locked --all-targets -- -D warnings`
-3. `bash -n scripts/*.sh`
-4. `verus --crate-type=lib core/src/lib.rs` (plus `0` `assume`/`admit`/`external_body` check)
-5. `cargo kani -p vgpu-ffi`
-6. Release/host build: `make -C kmod rust-obj-check modules elf-audit` (`panic-never` + 3/3 negative controls + `ELF AUDIT PASS` on `x86_64` and `aarch64`).
+3. `bash -n scripts/*.sh`, `scripts/test-probe.sh`, `scripts/test-live-compute-bench.sh`, and `python3 -m py_compile scripts/extract_gb20b_bundle.py`
+4. `make -C kmod rust-obj-check` (`129/129` `TCB_SYMS` `panic-never` + 3/3 negative controls)
+5. `verus --crate-type=lib core/src/lib.rs` (plus `0` `assume`/`admit`/`external_body` check)
+6. `cargo kani -p vgpu-ffi`
+7. Release/host build: `make -C kmod rust-obj-check modules elf-audit` (`panic-never` + 3/3 negative controls + `ELF AUDIT PASS` on `x86_64` and `aarch64`).

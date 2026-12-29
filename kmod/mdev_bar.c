@@ -291,7 +291,7 @@ static bool phys_bar0_ro_safe(bool is_v3, u32 off)
 		return true;
 	if (off >= 0x00022400u && off < (is_v3 ? 0x00023000u : 0x00022800u)) /* NV_PTOP device/chip config (GB202 DEVICE_INFO2 at 0x22800..0x22d84) */
 		return true;
-	if (is_v3 && off == 0x00820434u) /* GB202 read-only NV_FUSE strap probed by WDDM */
+	if (is_v3 && off >= 0x00820000u && off < 0x00824000u) /* GB202 read-only NV_FUSE SKU straps (0x820c04 displayless override runs earlier) */
 		return true;
 	if (off >= 0x00101000u && off < 0x00101200u) /* NV_PEXTDEV_BOOT_0 straps */
 		return true;

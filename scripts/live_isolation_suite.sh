@@ -173,13 +173,20 @@ CUDA_EOF
 
 echo ""
 echo "--- Preparing CUDA test binary inside vm1..vm4 ---"
+BUILD_PIDS=()
 for i in 1 2 3 4; do
   ssh -i "$KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
     -p "$((2290 + i))" root@127.0.0.1 \
     "cat > /usr/local/bin/cuda_iso_stress.cu && nvcc -O2 /usr/local/bin/cuda_iso_stress.cu -o /usr/local/bin/cuda_iso_stress && sync" \
     <<< "$CUDA_SRC" &
+  BUILD_PIDS+=($!)
 done
-wait
+for idx in 0 1 2 3; do
+  if ! wait "${BUILD_PIDS[$idx]}"; then
+    echo "FAIL: CUDA test binary compile failed on vm$((idx + 1))" >&2
+    exit 1
+  fi
+done
 echo "Compiled /usr/local/bin/cuda_iso_stress on vm1..vm4."
 
 echo ""

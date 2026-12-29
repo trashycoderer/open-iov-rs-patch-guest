@@ -393,6 +393,44 @@ pub unsafe extern "C" fn vgpu_ce_batch_init_v1(
     VGPU_OK
 }
 
+/// Pre-validate `CeBatchState` raw pointer and `#[repr(u32)]` `fail_reason`
+/// discriminant before creating `&CeBatchState` / `&mut CeBatchState`.
+#[inline]
+unsafe fn ce_batch_validate_ptr(ptr: *const CeBatchState) -> bool {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return false;
+    }
+    // SAFETY: `ptr` is non-null, aligned, and caller-owned for `size_of::<CeBatchState>()`.
+    let reason_ptr = unsafe { &raw const (*ptr).fail_reason }.cast::<u32>();
+    // SAFETY: `CeFailReason` is `#[repr(u32)]` (valid discriminants `0..=11`); raw read avoids
+    // materializing an invalid enum reference on corrupted caller storage.
+    let raw_reason = unsafe { ptr::read(reason_ptr) };
+    raw_reason <= 11
+}
+
+/// Pre-validate `CeShadowRing` raw pointer, initialized capacity, and
+/// `#[repr(u32)]` `ShadowPhase` discriminant before creating `&CeShadowRing` /
+/// `&mut CeShadowRing`.
+#[inline]
+unsafe fn ce_shadow_validate_ptr(ptr: *const CeShadowRing) -> bool {
+    if ptr.is_null() || !ptr.is_aligned() {
+        return false;
+    }
+    // SAFETY: `ptr` is non-null, aligned, and caller-owned for `size_of::<CeShadowRing>()`.
+    let phase_ptr = unsafe { &raw const (*ptr).phase }.cast::<u32>();
+    // SAFETY: `ShadowPhase` is `#[repr(u32)]` (valid discriminants `0..=2`); raw read avoids UB.
+    let raw_phase = unsafe { ptr::read(phase_ptr) };
+    // SAFETY: `ptr` is non-null, aligned, and points to `CeShadowRing` storage.
+    let pb_cap_ptr = unsafe { &raw const (*ptr).pb_cap_dw };
+    // SAFETY: `pb_cap_ptr` points to readable `u32` field within `CeShadowRing`.
+    let pb_cap = unsafe { ptr::read(pb_cap_ptr) };
+    // SAFETY: `ptr` is non-null, aligned, and points to `CeShadowRing` storage.
+    let gpe_cap_ptr = unsafe { &raw const (*ptr).gpe_cap };
+    // SAFETY: `gpe_cap_ptr` points to readable `u32` field within `CeShadowRing`.
+    let gpe_cap = unsafe { ptr::read(gpe_cap_ptr) };
+    raw_phase <= 2 && pb_cap != 0 && gpe_cap >= 2
+}
+
 /// Set the validated GPU profile on an initialized `CeBatchState` (fail-closed on unknown ID).
 ///
 /// # Safety
@@ -403,7 +441,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_set_profile_v1(
     profile_id: u32,
 ) -> i32 {
     let st_ptr = storage.cast::<CeBatchState>();
-    if st_ptr.is_null() || !st_ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/enum discriminant before accessing fields.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) } {
         return VGPU_ERR_INVAL;
     }
     if profile_from_id(profile_id).is_none() {
@@ -423,7 +462,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_set_profile_v1(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_ce_batch_carry_skip_v1(storage: *const c_void) -> u32 {
     let st_ptr = storage.cast::<CeBatchState>();
-    if st_ptr.is_null() || !st_ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/enum discriminant before reading.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) } {
         return 0;
     }
     // SAFETY: Caller guarantees `storage` points to an initialized `CeBatchState`.
@@ -439,7 +479,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_carry_skip_v1(storage: *const c_void) -> 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_ce_batch_try_skip_dw_v1(storage: *mut c_void, dw: u32) -> u32 {
     let st_ptr = storage.cast::<CeBatchState>();
-    if st_ptr.is_null() || !st_ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/enum discriminant before creating `&mut`.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) } {
         return 0;
     }
     // SAFETY: Caller guarantees `storage` points to an exclusively held initialized `CeBatchState`.
@@ -468,8 +509,8 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
     out_dirty: *mut u32,
 ) -> i32 {
     let st_ptr = storage.cast::<CeBatchState>();
-    if st_ptr.is_null()
-        || !st_ptr.is_aligned()
+    // SAFETY: Pre-validates null/alignment/enum discriminant before creating `&mut`.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) }
         || ops.is_null()
         || !ops.is_aligned()
         || out_dirty.is_null()
@@ -550,8 +591,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_finish_v1(
     miss_cap: u32,
 ) -> i32 {
     let st_ptr = storage.cast::<CeBatchState>();
-    if st_ptr.is_null()
-        || !st_ptr.is_aligned()
+    // SAFETY: Pre-validates null/alignment/enum discriminant before creating `&`.
+    if unsafe { !ce_batch_validate_ptr(st_ptr) }
         || out_summary.is_null()
         || !out_summary.is_aligned()
     {
@@ -711,7 +752,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_reserve_v1(
     out_res: *mut VgpuCeShadowReservationC,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() || out_res.is_null() || !out_res.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } || out_res.is_null() || !out_res.is_aligned() {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -749,7 +791,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_reserve_v1(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_ce_shadow_seal_v1(storage: *mut c_void) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -768,7 +811,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_seal_v1(storage: *mut c_void) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vgpu_ce_shadow_abort_unpublished_v1(storage: *mut c_void) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -793,7 +837,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_publish_v1(
     out_hw_put: *mut u32,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() || out_hw_put.is_null() || !out_hw_put.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } || out_hw_put.is_null() || !out_hw_put.is_aligned() {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -822,7 +867,9 @@ pub unsafe extern "C" fn vgpu_ce_shadow_retire_v1(
     out_summary: *mut VgpuCeShadowRetireC,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() || out_summary.is_null() || !out_summary.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } || out_summary.is_null() || !out_summary.is_aligned()
+    {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -853,7 +900,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_reset_isolated_v1(
     hw_isolated: u32,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&mut`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees exclusive access to an initialized `CeShadowRing`.
@@ -875,7 +923,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_stats_v1(
     out_stats: *mut VgpuCeShadowStatsC,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null() || !ptr.is_aligned() || out_stats.is_null() || !out_stats.is_aligned() {
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) } || out_stats.is_null() || !out_stats.is_aligned() {
         return VGPU_ERR_INVAL;
     }
     // SAFETY: Caller guarantees `storage` points to an initialized `CeShadowRing`.
@@ -917,8 +966,8 @@ pub unsafe extern "C" fn vgpu_ce_shadow_rebuild_gpe_slot_v1(
     out_gpe1: *mut u32,
 ) -> i32 {
     let ptr = storage.cast::<CeShadowRing>();
-    if ptr.is_null()
-        || !ptr.is_aligned()
+    // SAFETY: Pre-validates null/alignment/phase discriminant/init before creating `&`.
+    if unsafe { !ce_shadow_validate_ptr(ptr) }
         || out_gpe0.is_null()
         || !out_gpe0.is_aligned()
         || out_gpe1.is_null()

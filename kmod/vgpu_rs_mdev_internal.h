@@ -355,6 +355,10 @@ struct vgpu_rs_mdev {
 	struct mutex unmap_lock;
 	/* Per-mdev channel & SET_PAGE_DIR lock (protects chans[] and set_pd3[] across RPC + VFIO) */
 	struct mutex chan_lock;
+	/* Serializes discrete VRAM guest writes (down_read) against channel inst_base
+	 * activation/deactivation (down_write). Strict lock order:
+	 *   chan_lock -> inst_wr_sem -> pdb_lock -> pramin_lock */
+	struct rw_semaphore inst_wr_sem;
 	spinlock_t pdb_lock; /* leaf spinlock for inst+0x200 PDB & inst-overlap checks */
 	/* Tracked guest channels (physical CE + virtual user channels) */
 	struct vgpu_guest_chan {
@@ -683,6 +687,7 @@ struct vgpu_pt_node {
 	bool has_sys_desc;
 	bool multi_parent;
 	s32 reserved_slot; /* >= 0: slot index owned by GSP-RM via 0x90f10106 */
+	bool reserved_slot_host_owned; /* true only while server-populated entry owns reserved_slot */
 	bool hash_valid;
 	u64 last_hash;
 	u64 hdma_min; /* pt_lock: sound bounding box of live SYS leaf host DMAs in cpu[] */
@@ -726,18 +731,7 @@ struct vgpu_ce_staged_pre {
 
 #define VGPU_PT_MAX_NODES 131072u
 
-enum vgpu_singleton_state {
-	VGPU_SGL_UNCLAIMED = 0,
-	VGPU_SGL_PENDING = 1,
-	VGPU_SGL_ACTIVE = 2,
-	VGPU_SGL_QUARANTINED = 3,
-};
-
-struct vgpu_singleton_slot {
-	enum vgpu_singleton_state state;
-	u32 owner_vm_id;
-	u64 owner_gen;
-};
+/* Singleton and golden-context state now live per-device inside `struct vgpu_rs_dev`. */
 
 
 /* -------------------------------------------------------------------------
@@ -809,6 +803,9 @@ u64 mdev_ensure_bar1_pd3e(struct vgpu_rs_mdev *m);
 void vgpu_hw_bar1_fini(struct vgpu_rs_dev *d);
 void vgpu_hw_bar1_init(struct vgpu_rs_dev *d);
 bool mdev_revoke_bar1_hw(struct vgpu_rs_mdev *m);
+bool mdev_zero_bar1_slot_pts_locked(struct vgpu_rs_dev *d,
+				     const struct vgpu_bar1_slot *bslot,
+				     void *zero_pd0);
 void mdev_mark_bar1_mapped_pts_dirty(struct vgpu_rs_mdev *m);
 int mdev_sync_bar1_hw(struct vgpu_rs_mdev *m);
 int mdev_update_bar1_root_and_sync(struct vgpu_rs_mdev *m, u64 entry);
@@ -883,29 +880,6 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 void mdev_shadow_rescan_work_fn(struct work_struct *work);
 
 /* Defined in mdev_rpc.c */
-extern struct mutex g_singleton_lock;
-extern struct vgpu_singleton_slot g_sgl_0afe;
-extern struct vgpu_singleton_slot g_sgl_0a9f;
-extern bool g_golden_ctx_done;
-extern bool g_golden_quarantined;
-extern u32 g_golden_owner_vm_id;
-extern struct mutex g_golden_lock;
-struct vgpu_golden_buf {
-	u16 bid;
-	bool is_sys;
-	u64 gpa;
-	u64 host_dma;
-	u64 sz;
-	void *pf_cpu;      /* PF-owned coherent buffer for SYS golden capture (never mapped to VM) */
-	dma_addr_t pf_dma;
-	u64 pf_vram_pa;    /* PF-owned VRAM capture address outside FbHeap (never mapped to VM) */
-	size_t pf_sz;
-	bool fw_visible;   /* true once sent to GSP-RM; never freed until confirmed FW stop (Astra R4 #11) */
-	u32 nz_dw;         /* non-zero dword count; 0 means leave guest buffer intact */
-	size_t snap_len;   /* immutable allocated byte length of data (Astra #7) */
-	void *data;
-};
-extern struct vgpu_golden_buf g_golden_bufs[3];
 bool guest_free_all_root_clients(struct vgpu_rs_mdev *m);
 void mdev_query_all_unbound_tokens(struct vgpu_rs_mdev *m, bool force_retry);
 int vgpu_rs_gsp_thread(void *data);

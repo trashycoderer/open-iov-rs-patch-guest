@@ -478,8 +478,12 @@ pub trait CeScanOps {
 }
 
 /// Pin a contiguous guest sysmem range `[g_pa, g_pa + span)`, requiring every
-/// 4 KiB page to pin contiguously in host DMA space.
+/// 4 KiB page to pin contiguously in host DMA space (bounded at 64 MiB to avoid
+/// unbounded loops under `chan_lock`).
 fn pin_contiguous_sys<O: CeScanOps>(ops: &mut O, g_pa: u64, span: u64) -> Option<u64> {
+    if span == 0 || span > (64u64 << 20) {
+        return None;
+    }
     let end = g_pa.checked_add(span)?;
     let last_byte = end.checked_sub(1)?;
     let h_pa = ops.pin_gpa(g_pa)?;
@@ -809,7 +813,22 @@ fn handle_phys_dst_precopy_and_dirty<O: CeScanOps>(
     if let Some(end) = g_pa.checked_add(dst_span) {
         let last_pg = end.saturating_sub(1) & !0xfffu64;
         let mut pg = g_pa & !0xfffu64;
+        let mut scanned: u32 = 0;
         while pg <= last_pg {
+            // Bound bloom loop to 4096 pages (16 MiB) under chan_lock; for larger
+            // physical transfers conservatively mark full PT + BAR resync while
+            // preserving `batch_unapplied_pt` whenever `!this_pre_copied`.
+            if scanned >= 4096u32 {
+                st.batch_dirty_full = true;
+                st.batch_dirty_bar = true;
+                st.batch_sem_valid = false;
+                st.batch_touched_pt = true;
+                if !this_pre_copied {
+                    st.batch_unapplied_pt = true;
+                }
+                break;
+            }
+            scanned = scanned.saturating_add(1u32);
             let b = ops.test_bloom(pg);
             if small_phys_dst || (b & CE_BLOOM_PT) != 0 {
                 st.record_dirty_page(pg);
@@ -2949,6 +2968,51 @@ mod tests {
             assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 0, 262_144, 262_144).is_some());
             assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 0, 262_144, 262_145).is_none());
             assert!(ce_validate_and_rebuild_gpe_slot(0, 0, 0, 1, 262_144, 262_144).is_none());
+        }
+
+        // 21. Bounded physical SYS pin (>64 MiB rejected) and bounded bloom loop (>16 MiB sets
+        //     dirty_full + dirty_bar + preserves batch_unapplied_pt when not pre-copied).
+        {
+            let mut ops21 = MockOps::default();
+            // 21a. >64 MiB physical SYSMEM SRC must fail closed immediately without unbounded pinning.
+            let mut st_big_sys =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_big_sys = [
+                inc_hdr(4, 0x0260, 2), 1, 0, // SRC=SYS_COH, DST=VID
+                inc_hdr(4, 0x0400, 8),
+                0, 0x0010_0000, // src gpa
+                0, 0x0010_0000, // dst vid
+                0x0010_0000, 0x0010_0000, // pitch 1 MiB
+                0x0010_0000, 65, // 65 MiB (> 64 MiB cap)
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+            ];
+            let res_big = ce_scan_pb_v1(&mut st_big_sys, &mut ops21, &mut pb_big_sys);
+            assert!(!res_big.ok);
+            assert_eq!(st_big_sys.fail_reason, CeFailReason::PhysSrcBlocked);
+
+            // 21b. 20 MiB physical VID->VID copy (> 4096-page bloom cap) succeeds, sets
+            //      batch_dirty_full & batch_dirty_bar, AND still records batch_unapplied_pt.
+            let mut st_big_vid =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            let mut pb_big_vid = [
+                inc_hdr(4, 0x0260, 2), 0, 0, // SRC=VID, DST=VID
+                inc_hdr(4, 0x0400, 8),
+                0, 0x0010_0000,
+                0, 0x0200_0000,
+                0x0010_0000, 0x0010_0000, // pitch 1 MiB
+                0x0010_0000, 20, // 20 MiB = 5120 pages > 4096 cap
+                inc_hdr(4, 0x0300, 1),
+                (1u32 << 13) | (1u32 << 12) | (1u32 << 9) | (1u32 << 8) | (1u32 << 7) | 2u32,
+            ];
+            let res_vid = ce_scan_pb_v1(&mut st_big_vid, &mut ops21, &mut pb_big_vid);
+            assert!(res_vid.ok);
+            assert!(st_big_vid.batch_dirty_full);
+            assert!(st_big_vid.batch_dirty_bar);
+            assert!(
+                st_big_vid.batch_unapplied_pt,
+                "bloom loop cap must preserve batch_unapplied_pt when not pre-copied"
+            );
         }
     }
 }

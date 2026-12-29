@@ -5,6 +5,7 @@
 
 #include <linux/sort.h>
 #include "vgpu_rs_mdev_internal.h"
+#include "vgpu_rs_host_video.h"
 
 static bool mdev_wait_or_run_pf_stop(struct vgpu_rs_dev *d);
 
@@ -305,13 +306,24 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 	{
 		unsigned long pflags;
 		u32 ci;
+		bool shadow_fw_confirmed = !m->teardown_quarantined &&
+					   !READ_ONCE(d->pf_fatal_reset) &&
+					   READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+
+		mutex_lock(&m->pt_lock);
 		for (ci = 0; ci < ARRAY_SIZE(m->chans); ci++) {
 			if (m->chans[ci].shadow)
-				mdev_detach_chan_shadow_locked(m, &m->chans[ci], true);
+				mdev_detach_chan_shadow_locked(m, &m->chans[ci],
+							       shadow_fw_confirmed);
 		}
+		mutex_unlock(&m->pt_lock);
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		memset(m->chans, 0, sizeof(m->chans));
+		m->chan_hi_water = 0;
+		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 		memset(m->tsgs, 0, sizeof(m->tsgs));
 		memset(m->set_pd3, 0, sizeof(m->set_pd3));
 		mdev_alloc_mem_clear_all_locked(m);
@@ -332,8 +344,7 @@ static void mdev_unpin_all_locked(struct vgpu_rs_mdev *m)
 		if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
 			memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
 			memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-			if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-						 (size_t)bslot.pd0_bytes, true) != 0)
+			if (!mdev_zero_bar1_slot_pts_locked(d, &bslot, m->bar1_pd0_cache))
 				bar1_wr_ok = false;
 		}
 		if (!bar1_wr_ok)
@@ -1599,8 +1610,7 @@ static bool mdev_revoke_vm_hw_mappings_locked(struct vgpu_rs_mdev *m,
 	if (mdev_bar1_slot_info(d, m->bar1_slot, &bslot)) {
 		memset(m->bar1_pd0_cache, 0, (size_t)bslot.pd0_bytes);
 		memset(m->bar1_pt_hash, 0, (size_t)bslot.pd0_bytes);
-		if (vgpu_rs_phys_vram_rw(d, bslot.pd0_pa, m->bar1_pd0_cache,
-					 (size_t)bslot.pd0_bytes, true) != 0)
+		if (!mdev_zero_bar1_slot_pts_locked(d, &bslot, m->bar1_pd0_cache))
 			bar1_wr_ok = false;
 	}
 	if (!bar1_wr_ok)
@@ -2015,17 +2025,21 @@ static enum vgpu_vm_iso_result mdev_isolate_vm_local(struct vgpu_rs_mdev *m)
 			continue;
 		mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 		(void)vgpu_chan_submit_deactivate(&ch->submit);
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		ch->active = false;
 		ch->inst_base = 0;
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 	}
 	{
 		unsigned long pflags;
+		down_write(&m->inst_wr_sem);
 		spin_lock_irqsave(&m->pdb_lock, pflags);
 		m->chan_hi_water = 0;
 		bitmap_zero(m->inst_pdb_bloom, 4096);
 		spin_unlock_irqrestore(&m->pdb_lock, pflags);
+		up_write(&m->inst_wr_sem);
 	}
 	mutex_lock(&m->pt_lock);
 	mutex_lock(&m->pin_lock);
@@ -3134,7 +3148,9 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						bool rc_notified = false;
 
 						mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
+						mutex_lock(&m->pt_lock);
 						mdev_detach_chan_shadow_locked(m, ch, true);
+						mutex_unlock(&m->pt_lock);
 						mutex_lock(&m->map_lock);
 						if (ch->token_bound) {
 							vgpu_tokenmap_remove(m->tmap, m->vm_id, m->generation,
@@ -3146,6 +3162,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 						(void)vgpu_chan_submit_deactivate(&ch->submit);
 						ch->pending_submit_seq = 0ULL;
 						ch->pending_submit_canceled = false;
+						down_write(&m->inst_wr_sem);
 						spin_lock_irqsave(&m->pdb_lock, pflags);
 						{
 							u64 freed_inst = (!ch->inst_is_sys) ? ch->inst_base : 0ULL;
@@ -3160,6 +3177,7 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 							ch->active = false;
 							ch->inst_base = 0;
 							spin_unlock_irqrestore(&m->pdb_lock, pflags);
+							up_write(&m->inst_wr_sem);
 							if (freed_inst)
 								mdev_invalidate_inst_base_ptes(m, freed_inst);
 						}
@@ -3299,10 +3317,21 @@ static void vgpu_vfio_dma_unmap(struct vfio_device *vdev, u64 iova, u64 length)
 					continue;
 				mdev_detach_ce_pre_overlays_chan(m, ci, ch->submit.incarnation);
 				(void)vgpu_chan_submit_deactivate(&ch->submit);
+				down_write(&m->inst_wr_sem);
 				spin_lock_irqsave(&m->pdb_lock, pflags);
 				ch->active = false;
 				ch->inst_base = 0;
 				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
+			}
+			{
+				unsigned long pflags;
+				down_write(&m->inst_wr_sem);
+				spin_lock_irqsave(&m->pdb_lock, pflags);
+				m->chan_hi_water = 0;
+				bitmap_zero(m->inst_pdb_bloom, 4096);
+				spin_unlock_irqrestore(&m->pdb_lock, pflags);
+				up_write(&m->inst_wr_sem);
 			}
 			pr_warn("vgpu_rs[vm%u]: dma_unmap escalated to quarantined VM root teardown (roots_freed=%d) before IOMMU revocation & unpin\n",
 				m->vm_id, roots_freed ? 1 : 0);
@@ -3625,6 +3654,7 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	spin_lock_init(&m->bar_root_lock);
 	mutex_init(&m->unmap_lock);
 	mutex_init(&m->chan_lock);
+	init_rwsem(&m->inst_wr_sem);
 	mutex_init(&m->pin_lock);
 	mutex_init(&m->pt_lock);
 	mutex_init(&m->map_lock);
@@ -3711,7 +3741,11 @@ static int vgpu_mdev_probe(struct mdev_device *mdev)
 	}
 	if (vgpu_handlemap_init(m->hmap) != VGPU_OK ||
 	    vgpu_tokenmap_init(m->tmap) != VGPU_OK ||
-	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK) {
+	    vgpu_fence_queue_init(m->fence_q) != VGPU_OK ||
+	    vgpu_bar1_scratch_set_hash_key_v1(m->bar1_scratch, d->pt_hash_key[0],
+					      d->pt_hash_key[1]) != VGPU_OK ||
+	    vgpu_vas_scratch_set_hash_key_v1(m->vas_scratch, d->pt_hash_key[0],
+					     d->pt_hash_key[1]) != VGPU_OK) {
 		rc = -EINVAL;
 		goto err_put;
 	}
@@ -3911,10 +3945,16 @@ static void vgpu_mdev_remove(struct mdev_device *mdev)
 		 * marking blocks FreeClean; quarantine on failure (Astra #1). */
 		if (scrub_started) {
 			ktime_t t0 = ktime_get();
+			bool pf_ok;
+
 			zrc = vgpu_rs_phys_vram_zero(d, m->slice.base, m->slice.size);
 			if (zrc == 0 &&
 			    vgpu_fault_consume(m->vm_id, m->generation, VGPU_FAULT_SCRUB_READBACK_FAIL))
 				zrc = -EIO;
+			pf_ok = !READ_ONCE(d->pf_fatal_reset) &&
+				READ_ONCE(d->pf_stop_state) == VGPU_PF_STOP_RUNNING;
+			if (!pf_ok && zrc == 0)
+				zrc = -ESHUTDOWN;
 			mutex_lock(&d->heap_lock);
 			vgpu_fbheap_scrub_done(d->fbheap, &t, fence,
 					       zrc == 0 ? 1 : 0,
@@ -3986,6 +4026,9 @@ static struct mdev_driver vgpu_rs_mdev_driver = {
 	.driver = {
 		.name = "vgpu_rs_mdev",
 		.owner = THIS_MODULE,
+#ifdef VGPU_HAVE_DRIVER_SUPPORT_OVERRIDE
+		.support_driver_override = true,
+#endif
 	},
 };
 
@@ -4147,7 +4190,9 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			"NVIDIA TU11x 8GiB VRAM Slice (Verus-verified)",
 		};
 		const char *const *names;
-		u64 usable = d->usable_size;
+		u64 hv_reserved = vgpu_hv_optin_reserved_bytes(d);
+		u64 usable = (d->usable_size > hv_reserved) ? (d->usable_size - hv_reserved) : 0ULL;
+		u32 max_slots = hv_reserved ? (VGPU_FBHEAP_MAX_SLICES - 1u) : VGPU_FBHEAP_MAX_SLICES;
 		int i;
 
 		if (d->chip.profile_id == VGPU_PROFILE_GB202_RTX5090)
@@ -4167,19 +4212,21 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d)
 			g_mdev_types[i].mtype.pretty_name = names[i];
 			g_mdev_types[i].vram_bytes = slice_sizes[i];
 			g_mdev_types[i].max_instances =
-				(u32)min_t(u64, VGPU_FBHEAP_MAX_SLICES, cnt);
+				(u32)min_t(u64, max_slots, cnt);
 		}
 	}
-	mutex_lock(&g_singleton_lock);
-	memset(&g_sgl_0afe, 0, sizeof(g_sgl_0afe));
-	memset(&g_sgl_0a9f, 0, sizeof(g_sgl_0a9f));
-	mutex_unlock(&g_singleton_lock);
-	mutex_lock(&g_golden_lock);
-	g_golden_ctx_done = false;
-	g_golden_quarantined = false;
-	g_golden_owner_vm_id = 0;
-	memset(g_golden_bufs, 0, sizeof(g_golden_bufs));
-	mutex_unlock(&g_golden_lock);
+	mutex_lock(&d->singleton_lock);
+	memset(&d->sgl_0afe, 0, sizeof(d->sgl_0afe));
+	memset(&d->sgl_0a9f, 0, sizeof(d->sgl_0a9f));
+	mutex_unlock(&d->singleton_lock);
+	mutex_lock(&d->golden_lock);
+	d->golden_ctx_done = false;
+	d->golden_quarantined = false;
+	d->golden_owner_vm_id = 0;
+	memset(d->golden_bufs, 0, sizeof(d->golden_bufs));
+	memset(d->golden_retired, 0, sizeof(d->golden_retired));
+	d->golden_retired_cnt = 0;
+	mutex_unlock(&d->golden_lock);
 	INIT_LIST_HEAD(&d->mdev_list);
 	mutex_init(&d->mdev_lock);
 
