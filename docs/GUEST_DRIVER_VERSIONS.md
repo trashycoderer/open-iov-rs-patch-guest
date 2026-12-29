@@ -95,7 +95,11 @@ guest driver ──► guest_abi (guest → host) ──► RPC mediator ──�
 - Upstream now refuses privileged diagnostic, BINAPI and I2C commands from guests.
   Recorded 570 and 580 guests send a few that used to succeed: `0x20810108`,
   `0x208f1105` and `0x402c0101`, plus `0x20810107` from 580.196.11 only. They now get
-  `NOT_SUPPORTED`. The effect on 580 guests has not been checked on hardware.
+  `NOT_SUPPORTED`. With `580.196.11` on an RTX 3070 this broke nothing that
+  `scripts/guest-gpu-test.sh` checks: 19 passed, 2 skipped, and only managed memory
+  failed, as before. The guest's kernel log shows
+  `GspRmAlloc failed: ... hClass=0x0000208f` when programs start; that is this block
+  and is harmless.
 - The guest gets the features of the **host** firmware. A newer guest driver does
   not add features that need newer firmware.
 - Some query commands take a list of item numbers. A newer guest can ask for an
