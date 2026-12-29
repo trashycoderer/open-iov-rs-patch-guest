@@ -3582,9 +3582,11 @@ static int __init vgpu_rs_init(void)
 	 * otherwise subsequent pci_driver probes fail with "Resources present before probing". */
 	d->devres_grp = devres_open_group(&d->pdev->dev, NULL, GFP_KERNEL);
 
+	vgpu_rs_trace_init();
 	rc = probe_target_gpu(d);
 	if (rc) {
 		cleanup_dev(d);
+		vgpu_rs_trace_exit();
 		vgpu_rs_mdev_compat_exit();
 		return rc;
 	}
@@ -3599,6 +3601,7 @@ static void __exit vgpu_rs_exit(void)
 	vgpu_fault_test_exit();
 	cleanup_dev(g_dev);
 	g_dev = NULL;
+	vgpu_rs_trace_exit();
 	vgpu_rs_mdev_compat_exit();
 	pr_info("vgpu_rs: unloaded cleanly\n");
 }

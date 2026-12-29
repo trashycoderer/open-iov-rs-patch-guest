@@ -39,6 +39,7 @@ cp \
   "${REPO_ROOT}/kmod/mdev_ce.c" \
   "${REPO_ROOT}/kmod/mdev_rpc.c" \
   "${REPO_ROOT}/kmod/mdev_bar.c" \
+  "${REPO_ROOT}/kmod/mdev_trace.c" \
   "${REPO_ROOT}/kmod/vgpu_rs_ce_shadow.c" \
   "${REPO_ROOT}/kmod/vgpu_rs_kmod.h" \
   "${REPO_ROOT}/kmod/vgpu_rs_mdev_internal.h" \
@@ -52,10 +53,12 @@ cp "${REPO_ROOT}/include/vgpu_rs.h" "${DEST_DIR}/vgpu_rs.h"
 cp "${REPO_ROOT}/include/vgpu_rs.h" "${DEST_DIR}/include/vgpu_rs.h"
 cp "${REPO_ROOT}/scripts/vgpu-rs-ctl.sh" "${DEST_DIR}/scripts/vgpu-rs-ctl.sh"
 cp "${REPO_ROOT}/scripts/probe-gpu.sh" "${DEST_DIR}/scripts/probe-gpu.sh"
+cp "${REPO_ROOT}/scripts/vgpu-diagnose.sh" "${DEST_DIR}/scripts/vgpu-diagnose.sh"
 cp "${REPO_ROOT}/scripts/extract_gb20b_bundle.py" "${DEST_DIR}/scripts/extract_gb20b_bundle.py"
 chmod 0755 \
   "${DEST_DIR}/scripts/vgpu-rs-ctl.sh" \
   "${DEST_DIR}/scripts/probe-gpu.sh" \
+  "${DEST_DIR}/scripts/vgpu-diagnose.sh" \
   "${DEST_DIR}/scripts/extract_gb20b_bundle.py"
 cp "${REPO_ROOT}/LICENSE" "${REPO_ROOT}/README.md" "${DEST_DIR}/"
 

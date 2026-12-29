@@ -602,6 +602,11 @@ struct vgpu_rs_mdev {
 	atomic64_t prof_mmu_ns;
 	atomic64_t prof_large_sys_ok;
 	atomic64_t prof_large_sys_fallback;
+
+	/* Driver progress reporting (mdev_trace.c) */
+	unsigned long trace_seen; /* VGPU_SEEN_* bits since the last reset */
+	atomic64_t trace_bar0_reads;
+	atomic64_t trace_bar0_writes;
 };
 
 #define VGPU_MDEV_MAX_ALLOC_MEMS 131072u
@@ -893,6 +898,23 @@ void mdev_bar0_write(struct vgpu_rs_mdev *m, u32 off, const void *src, size_t co
 void mdev_bar_aperture_rw(struct vgpu_rs_mdev *m, bool is_bar1, u64 off,
 				 void *buf, size_t count, bool write,
 				 atomic64_t *ops_cnt, atomic64_t *ns_cnt);
+
+/* Defined in mdev_trace.c */
+#define VGPU_TRACE_READ      'R'
+#define VGPU_TRACE_WRITE     'W'
+#define VGPU_TRACE_BLOCKED   'X'
+#define VGPU_TRACE_CFG_WRITE 'C'
+#define VGPU_TRACE_RESET     'Z'
+
+#define VGPU_SEEN_READ    0
+#define VGPU_SEEN_WRITE   1
+#define VGPU_SEEN_NON_GSP 2
+
+void mdev_trace_access(struct vgpu_rs_mdev *m, u8 op, u32 off, const void *data, size_t len);
+void mdev_trace_bar0(struct vgpu_rs_mdev *m, bool write, u32 off, const void *data, size_t len);
+void mdev_trace_open(struct vgpu_rs_mdev *m);
+void mdev_trace_reset(struct vgpu_rs_mdev *m);
+void mdev_trace_close(struct vgpu_rs_mdev *m);
 
 /* Small inline helpers shared across mdev translation units */
 /* Synchronized wrapper around Verus FbHeap in_slice (Astra #14: Rust &/&mut soundness) */

@@ -79,6 +79,31 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
 
 ---
 
-## 5. Reproduction Script
+## 5. Finding Out Why a Driver Failed
+
+On the host, record one failed attempt (`112` is the Proxmox VM number):
+
+```bash
+sudo bash scripts/vgpu-diagnose.sh start
+# start the VM and install the driver, then wait a minute
+sudo bash scripts/vgpu-diagnose.sh stop 112
+```
+
+It prints how far the guest driver got and saves a report. `report 112` does the same for
+the whole boot without recording, and `analyze host.txt 112` reads a saved kernel log.
+
+In the Windows guest, run this as administrator right after the failure. It only reads
+settings and logs, and names the device error code and the failed install step:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\windows-guest-diagnose.ps1
+```
+
+The module always logs `guest driver progress:` lines. The register recorder
+(`trace_guest=1`, read from `/sys/kernel/debug/vgpu_rs/guest_trace`) is off by default.
+
+---
+
+## 6. Reproduction Script
 
 See [`scripts/win_guest_bringup.sh`](../scripts/win_guest_bringup.sh) for the unattended UEFI OVMF Windows Server 2022 Evaluation + OpenSSH provisioning harness used on `kpg-epyc-01`.

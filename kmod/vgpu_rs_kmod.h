@@ -325,4 +325,8 @@ int vgpu_rs_mdev_init(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_exit(struct vgpu_rs_dev *d);
 void vgpu_rs_mdev_release_golden(struct vgpu_rs_dev *d, bool hw_stopped_clean);
 
+/* Guest register recorder (mdev_trace.c) */
+void vgpu_rs_trace_init(void);
+void vgpu_rs_trace_exit(void);
+
 #endif /* VGPU_RS_KMOD_H */

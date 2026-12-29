@@ -1569,6 +1569,7 @@ static int vgpu_vfio_open(struct vfio_device *vdev)
 		(void)vgpu_bar1_sync_mark_dirty(&m->bar1_sync);
 		spin_unlock_irqrestore(&m->bar1_sync_lock, flags);
 		m->rpc_count = 0;
+		mdev_trace_open(m);
 		m->gsp_thread = kthread_run(vgpu_rs_gsp_thread, m,
 					    "vgpu_rs_vm%u", m->vm_id);
 		if (IS_ERR(m->gsp_thread)) {
@@ -2370,6 +2371,7 @@ static void vgpu_vfio_close(struct vfio_device *vdev)
 				atomic64_read(&m->prof_mmu_ops), atomic64_read(&m->prof_mmu_ns) / 1000000LL,
 				atomic64_read(&m->prof_large_sys_ok), atomic64_read(&m->prof_large_sys_fallback));
 		}
+		mdev_trace_close(m);
 		pr_info("vgpu_rs[vm%u]: VFIO close cleanly completed\n", m->vm_id);
 	}
 }
@@ -2398,6 +2400,7 @@ static ssize_t vgpu_vfio_read(struct vfio_device *vdev, char __user *buf,
 		if (off + count > bar0_sz || count > sizeof(tmp))
 			return -EINVAL;
 		mdev_bar0_read(m, (u32)off, tmp, count);
+		mdev_trace_bar0(m, false, (u32)off, tmp, count);
 		if (copy_to_user(buf, tmp, count))
 			return -EFAULT;
 		*ppos += count;
@@ -2437,6 +2440,7 @@ static ssize_t vgpu_vfio_write(struct vfio_device *vdev, const char __user *buf,
 		n = min_t(size_t, count, min_t(size_t, sizeof(kbuf), VGPU_MDEV_CFG_SIZE - off));
 		if (copy_from_user(kbuf, buf, n))
 			return -EFAULT;
+		mdev_trace_access(m, VGPU_TRACE_CFG_WRITE, (u32)off, kbuf, n);
 		mdev_cfg_write_bytes(m, (loff_t)off, kbuf, n);
 		*ppos += n;
 		return n;
@@ -2447,6 +2451,7 @@ static ssize_t vgpu_vfio_write(struct vfio_device *vdev, const char __user *buf,
 			return -EINVAL;
 		if (copy_from_user(tmp, buf, count))
 			return -EFAULT;
+		mdev_trace_bar0(m, true, (u32)off, tmp, count);
 		mdev_bar0_write(m, (u32)off, tmp, count);
 		*ppos += count;
 		return count;
@@ -2660,6 +2665,7 @@ static long vgpu_vfio_ioctl(struct vfio_device *vdev, unsigned int cmd, unsigned
 		unsigned long flags;
 		u64 reset_gen;
 
+		mdev_trace_reset(m);
 		spin_lock_irqsave(&m->bar0_lock, flags);
 		vgpu_guest_bar0_reset(m->bar0_model);
 		m->pending_gb202_cot = false;

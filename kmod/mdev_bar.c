@@ -411,6 +411,8 @@ void mdev_bar0_read(struct vgpu_rs_mdev *m, u32 off, void *dst, size_t count)
 		if (phys_bar0_ro_safe(mdev_is_v3(m), off)) {
 			val = vgpu_rs_phys_read32(d, off);
 			put_unaligned_le32(val, dst);
+		} else {
+			mdev_trace_access(m, VGPU_TRACE_BLOCKED, off, NULL, count);
 		}
 		return;
 	}
