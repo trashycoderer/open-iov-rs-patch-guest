@@ -37,7 +37,7 @@ So far we have verified **4 GPUs** on real hardware (**RTX 2080 SUPER Max-Q (`TU
 **How to try it & report back:**
 0. *(Optional read-only preflight)* Run `bash scripts/probe-gpu.sh` as a normal user (see [`docs/GPU_PREFLIGHT.md`](docs/GPU_PREFLIGHT.md)) to verify your kernel floor, PCI IDs, IOMMU group count, and BAR sizes without unbinding drivers.
 1. Grab the prebuilt DKMS bundle from **[Release `v0.8.0-alpha.2`](https://github.com/luke/open-iov-rs/releases/tag/v0.8.0-alpha.2)** (no nightly Rust toolchain needed) and check your card in [`docs/SUPPORTED_GPUS.md`](docs/SUPPORTED_GPUS.md).
-2. Load, create a slice, boot a guest (`570.144` / `621.47` Linux or `572.83` Windows — on Windows 11 24H2/26H2 disable HAGS via `HwSchMode=1` and reboot before installing `572.83`; `scripts/windows-vgpu-fix.ps1` applies all needed settings; see [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md)), and unload using `./scripts/vgpu-rs-ctl.sh`.
+2. Load, create a slice, boot a guest (`570.144` / `621.47` Linux or `572.83` Windows — on Windows 11 24H2/26H2 disable HAGS via `HwSchMode=1` and reboot before installing `572.83`; set up the VM with `scripts/windows-vgpu-fix.ps1`; see [`docs/WINDOWS_GUEST_BRINGUP.md`](docs/WINDOWS_GUEST_BRINGUP.md)), and unload using `./scripts/vgpu-rs-ctl.sh`.
 3. **[Open a GitHub Issue](https://github.com/luke/open-iov-rs/issues)** (whether it worked or hit an error!) with:
    - `lspci -nn | grep -i nvidia` and `uname -r`
    - `dmesg | grep vgpu_rs` output

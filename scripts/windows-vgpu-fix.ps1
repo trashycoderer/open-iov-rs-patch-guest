@@ -1,11 +1,12 @@
-# Temporary fix for Windows guests: applies every registry setting the NVIDIA
-# driver (tested with 572.83) needs to start on an open-iov-rs vGPU.
+# Setup for Windows guests: applies every registry setting the NVIDIA driver
+# (tested with 572.83) needs to start on an open-iov-rs vGPU.
 #
 # Run it INSIDE the Windows VM: right-click, "Run with PowerShell". Or:
 #
 #   powershell -ExecutionPolicy Bypass -File .\windows-vgpu-fix.ps1
 #
-# then restart Windows. Run it again after installing or updating the driver.
+# New VM: run it, restart, install the driver, run it again, restart. After a
+# driver update: run it again and restart.
 #
 #   -Check   only show the current settings, change nothing
 #   -Undo    put back the values from before the first run

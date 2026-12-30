@@ -64,12 +64,7 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
   - **Root causes resolved in `v0.8.0-alpha.2`:**
     1. **WDDM 3.2 async paging CE pipelining (`#70`):** Eliminated the 22.67s QEMU BQL AB-BA deadlock (`22,673 ms -> 25.4 ms`) and shadow-CE mid-batch unsatisfied-`SEMAPHORE_ACQUIRE` circular deadlock (`ho=0xff04000a`), plus stripped HAGS `NV_SCHEDULER` (`0xcbcb`) from `0x0080_0292` and allocs.
     2. **Disable HAGS (`HwSchMode=1`) before driver start:** Windows 11 24H2/26H2 `DxgKrnl` enables HAGS by default, which causes `CM_PROB_FAILED_POST_START` (Code 43) during `DxgkDdiStartDevice`. Setting `HwSchMode=1` (DWORD) + `EnableGpuFirmware=1` (DWORD) and rebooting once before installing/starting `572.83` brings up the GPU cleanly:
-       ```powershell
-       # Run as Administrator in Windows 11 guest, then reboot BEFORE installing 572.83:
-       New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers" -Name HwSchMode -Value 1 -PropertyType DWord -Force
-       New-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Force | Out-Null
-       New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\nvlddmkm" -Name EnableGpuFirmware -Value 1 -PropertyType DWord -Force
-       ```
+       [Section 5](#5-setting-up-a-windows-vm) has the script that applies these settings.
        *(Also set `EnableGpuFirmware=1` on the adapter's Display Class key under `HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\00xx` if upgrading an existing VM; keep Memory Integrity / HVCI disabled.)*
   - **Verified Live Windows 11 26H2 Output (`pve-bmc-102`, RTX 3090 `0000:01:00.0`, `pci-4g`, `ich9-intel-hda` + `hda-duplex`):**
     - `nvidia-smi`: `NVIDIA GeForce RTX 3090, 572.83, 4096 MiB, 0x87D51043` (`Status: OK`, `CM_PROB_NONE`)
@@ -79,12 +74,20 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
 
 ---
 
-## 5. Quick Fix: One Script for All Guest Settings (Temporary)
+## 5. Setting Up a Windows VM
 
 [`scripts/windows-vgpu-fix.ps1`](../scripts/windows-vgpu-fix.ps1) applies every setting the
-Windows driver needs. Copy it into the VM, right-click it and choose **Run with PowerShell**,
-then restart Windows. Run it again after installing or updating the driver. `-Check` only shows
-the settings, and `-Undo` puts the old values back. It refuses to run outside a QEMU VM.
+Windows driver needs. Inside the VM:
+
+1. Copy the script in, right-click it and choose **Run with PowerShell**.
+2. Restart Windows.
+3. Install the NVIDIA driver (`572.83` is the verified version). Leave **Perform a clean
+   installation** unticked, and do not restart yet.
+4. Run the script again. Some settings can only be made once the driver is installed.
+5. Restart Windows.
+
+After a driver update, repeat steps 4 and 5. `-Check` only shows the settings, and `-Undo` puts
+the old values back. The script refuses to run outside a QEMU VM.
 
 | Setting | Where | Without it |
 |---|---|---|
