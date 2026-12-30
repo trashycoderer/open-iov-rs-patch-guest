@@ -79,7 +79,38 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
 
 ---
 
-## 5. Finding Out Why a Driver Failed
+## 5. Quick Fix: One Script for All Guest Settings (Temporary)
+
+[`scripts/windows-vgpu-fix.ps1`](../scripts/windows-vgpu-fix.ps1) applies every setting the
+Windows driver needs. Copy it into the VM, right-click it and choose **Run with PowerShell**,
+then restart Windows. Run it again after installing or updating the driver. `-Check` only shows
+the settings, and `-Undo` puts the old values back. It refuses to run outside a QEMU VM.
+
+| Setting | Where | Without it |
+|---|---|---|
+| `EnableGpuFirmware=1` | `Services\nvlddmkm` and the driver's Display Class key | `nvlddmkm.sys` crashes Windows (`0x7E`) |
+| `RmForceGridDisplayless=1` | the driver's Display Class key | Code 43 on some setups (see below) |
+| `HwSchMode=1` | `Control\GraphicsDrivers` | Code 43 on Windows 11 24H2 and later |
+| `TdrDelay=30`, `TdrDdiDelay=30` | `Control\GraphicsDrivers` | Windows can reset the GPU while it is busy (`0x141`, event 4101) |
+
+**Display code 43 (RTX 3070, Windows 11 25H2 `26200`, `572.83`, `pci-2g` and `pci-4g`):** the
+driver started, but Windows refused it with `0xC0000059` and logged `Force to stop DWM clone
+supported adapter ... due to target ID does not support DWM clone`. The driver had reported a
+display output the vGPU does not have. `RmForceGridDisplayless=1` makes it start as a GPU
+without outputs. Turning the setting off and on again brought the error back and removed it.
+With it on, a CUDA kernel (64M values) and 100 Direct3D 11 frames gave no errors, also after a
+restart. Windows logged one `0x141` GPU timeout after that restart, before the longer
+timeouts were set; whether they prevent it is not tested yet.
+
+**Why the host cannot do all of this:** the driver reads these values from the guest's own
+registry. Reading `nvlddmkm.sys` `572.83` shows that in its normal Windows (WDDM) mode GSP
+firmware is off unless `EnableGpuFirmware` turns it on.
+The no-display choice has other inputs besides the registry value, so the host may be able to
+trigger that one; this is not implemented.
+
+---
+
+## 6. Finding Out Why a Driver Failed
 
 On the host, record one failed attempt (`112` is the Proxmox VM number):
 
@@ -104,6 +135,6 @@ The module always logs `guest driver progress:` lines. The register recorder
 
 ---
 
-## 6. Reproduction Script
+## 7. Reproduction Script
 
 See [`scripts/win_guest_bringup.sh`](../scripts/win_guest_bringup.sh) for the unattended UEFI OVMF Windows Server 2022 Evaluation + OpenSSH provisioning harness used on `kpg-epyc-01`.
