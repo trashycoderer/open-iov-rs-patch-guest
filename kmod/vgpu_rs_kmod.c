@@ -76,6 +76,10 @@ static bool aspm_disable = true;
 module_param(aspm_disable, bool, 0444);
 MODULE_PARM_DESC(aspm_disable, "Disable PCIe ASPM L0s/L1 on claimed discrete GPU to eliminate BAR0/PRAMIN wake latency (default 1)");
 
+static int gpc_clk_floor = -1;
+module_param(gpc_clk_floor, int, 0444);
+MODULE_PARM_DESC(gpc_clk_floor, "Discrete GPU minimum GPC clock floor: -1 auto VBIOS P0 max (default), 0 disabled, >0 explicit MHz");
+
 #define REG_PMC_BOOT_0_PROBE    0x00000000u
 #define REG_PMC_BOOT_42_PROBE   0x00000a00u
 #define VGPU_BAR0_ID_PROBE_LEN  0x00001000u
@@ -357,12 +361,14 @@ static void kmod_delay_us(void *ctx, uint64_t us)
 	(void)ctx;
 	if (us == 0)
 		return;
-	if (us <= 1000ULL)
+	if (us <= 50ULL) {
 		udelay((unsigned long)us);
-	else if (us <= 20000ULL)
-		usleep_range((unsigned long)us, (unsigned long)us + 200UL);
-	else
+	} else if (us <= 20000ULL) {
+		unsigned long slack = max_t(unsigned long, (unsigned long)(us >> 2), 25UL);
+		usleep_range((unsigned long)us, (unsigned long)us + slack);
+	} else {
 		msleep(DIV_ROUND_UP_ULL(us, 1000ULL));
+	}
 }
 
 static u32 ring_distance(u32 from, u32 to, u32 count)
@@ -379,6 +385,7 @@ static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
 	struct vgpu_rs_dev *d = ctx;
 	struct msgq_tx_hdr *cmd_hdr;
 	u32 msg_count, wp, elem_count, i, slot, new_wp;
+	u64 wait_start_us;
 
 	if (!d || !d->queue.pages || !data || len == 0 ||
 	    (len % VGPU_PAGE_SIZE) != 0)
@@ -390,6 +397,38 @@ static int32_t kmod_queue_submit(void *ctx, const uint8_t *data, size_t len)
 	wp = le32_to_cpu(READ_ONCE(cmd_hdr->write_ptr));
 	if (msg_count == 0 || wp >= msg_count || elem_count >= msg_count)
 		return VGPU_ERR_INVAL;
+
+	/* Verify command ring free space against firmware's consumer read_ptr
+	 * (in STAT page rx_hdr_off under SWAP_RX) before writing so multi-record
+	 * continuation RPCs can never overwrite unread firmware commands. */
+	wait_start_us = (u64)ktime_to_us(ktime_get());
+	for (;;) {
+		u32 rp = 0u, used, free_slots;
+
+		if (d->stat_linked) {
+			const u8 *stat_page = chunk_page_va(&d->queue, VGPU_QUEUE_STAT_PAGE);
+			const struct msgq_tx_hdr *stat_hdr = (const struct msgq_tx_hdr *)stat_page;
+			u32 rx_off = le32_to_cpu(READ_ONCE(stat_hdr->rx_hdr_off));
+
+			if (rx_off >= sizeof(*stat_hdr) && rx_off + 4u <= VGPU_PAGE_SIZE) {
+				dma_rmb();
+				rp = le32_to_cpu(READ_ONCE(*(const __le32 *)(stat_page + rx_off)));
+				if (rp >= msg_count)
+					return VGPU_ERR_PRI;
+			}
+		}
+		used = ring_distance(rp, wp, msg_count);
+		free_slots = (msg_count - 1u) - used;
+		if (free_slots >= elem_count)
+			break;
+		if (!d->stat_linked ||
+		    ((u64)ktime_to_us(ktime_get()) - wait_start_us) >= 1000000ULL)
+			return VGPU_ERR_TIMEOUT;
+		if (((u64)ktime_to_us(ktime_get()) - wait_start_us) < 250ULL)
+			udelay(10);
+		else
+			usleep_range(50, 100);
+	}
 
 	for (i = 0; i < elem_count; i++) {
 		slot = wp + i;
@@ -1377,11 +1416,11 @@ static int kmod_wait_gsp_init_done(struct vgpu_rs_dev *d,
 	return rc;
 }
 
-int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
-			 const void *req, size_t req_len,
-			 u32 *out_rpc_result,
-			 void *out_reply, size_t out_cap,
-			 size_t *out_reply_len)
+static int vgpu_rs_host_raw_rpc_flags(struct vgpu_rs_dev *d, u32 function,
+				      const void *req, size_t req_len,
+				      u32 flags, u32 *out_rpc_result,
+				      void *out_reply, size_t out_cap,
+				      size_t *out_reply_len)
 {
 	struct vgpu_mmio_ops mmio;
 	struct vgpu_clock_ops clk;
@@ -1401,7 +1440,7 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 		return -ENODEV;
 	}
 	rc = vgpu_rm_raw_rpc(&d->boot, &mmio, &clk, &qops,
-			     function, req, req_len,
+			     function, req, req_len, flags,
 			     d->rpc_tx_buf, VGPU_RX_BUF_SIZE,
 			     d->rpc_rx_buf, VGPU_RX_BUF_SIZE,
 			     &res, &rlen);
@@ -1418,6 +1457,17 @@ int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
 	}
 	mutex_unlock(&d->rpc_lock);
 	return rc;
+}
+
+int vgpu_rs_host_raw_rpc(struct vgpu_rs_dev *d, u32 function,
+			 const void *req, size_t req_len,
+			 u32 *out_rpc_result,
+			 void *out_reply, size_t out_cap,
+			 size_t *out_reply_len)
+{
+	return vgpu_rs_host_raw_rpc_flags(d, function, req, req_len, 0u,
+					  out_rpc_result, out_reply,
+					  out_cap, out_reply_len);
 }
 
 int vgpu_rs_host_alloc_client(struct vgpu_rs_dev *d, u32 h_client,
@@ -1499,6 +1549,327 @@ bool vgpu_rs_pf_emergency_stop_and_reset(struct vgpu_rs_dev *d, bool all_sibling
 	return confirmed;
 }
 
+/* Discrete GPU GPC clock floor (inspired by upstream open-iov 1.0.13):
+ * Keeps discrete GPUs out of P8 210 MHz boot idle by applying PERF_BOOST_SET_2X
+ * + PERF_LIMITS_SET_STATUS_V2 (LOCKED_CLOCKS_MIN, VBIOS P0 POINT_MAX by default
+ * or explicit MHz with 1x/2x CLK_GET_PUBLIC_DOMAIN_INFO_V2 scaling), honoring
+ * all GSP-RM power/thermal caps and releasing cleanly back to P8 on unload. */
+#define VGPU_CTRL_PERF_BOOST_SET_2X         0x20800a9au
+#define VGPU_CTRL_PERF_GET_CURRENT_PSTATE   0x20802068u
+#define VGPU_CTRL_CLK_GET_PUBLIC_DOMAIN_V2  0x20809064u
+#define VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2 0x2080e0afu
+#define VGPU_PERF_LIMIT_LOCKED_CLOCKS_MIN   0x79u
+#define VGPU_PERF_LIMIT_INPUT_DISABLED      0u
+#define VGPU_PERF_LIMIT_INPUT_PSTATE        1u
+#define VGPU_PERF_LIMIT_INPUT_FREQ          2u
+#define VGPU_PERF_PSTATE_P0                 1u
+#define VGPU_PERF_PSTATE_POINT_MAX          2u
+#define VGPU_PERF_LIMITS_V2_PARAMS_SIZE     80904u
+#define VGPU_CLK_PUBLIC_DOMAIN_V2_SIZE      520u
+
+static int vgpu_rs_host_ctrl_rpc(struct vgpu_rs_dev *d, u32 h_client, u32 h_subdev,
+				 u32 cmd, const void *params, size_t params_len,
+				 u32 *out_status, void *out_reply_params,
+				 size_t out_reply_cap)
+{
+	const size_t ctrl_hdr = 24u;
+	size_t req_len, rlen = 0;
+	u8 *req_buf, *rsp_buf = NULL;
+	size_t rsp_cap = 64u;
+	u32 rpc_res = 0, status = 0xffffffffu;
+	int rc;
+
+	if (!d || !h_client || !h_subdev || params_len > (1u << 20))
+		return -EINVAL;
+	req_len = ctrl_hdr + params_len;
+	req_buf = kvzalloc(req_len, GFP_KERNEL);
+	if (!req_buf)
+		return -ENOMEM;
+
+	if (out_reply_params && out_reply_cap > 0u)
+		rsp_cap = max_t(size_t, rsp_cap, ctrl_hdr + out_reply_cap);
+	rsp_buf = kvzalloc(rsp_cap, GFP_KERNEL);
+	if (!rsp_buf) {
+		kvfree(req_buf);
+		return -ENOMEM;
+	}
+
+	put_unaligned_le32(h_client, req_buf + 0u);
+	put_unaligned_le32(h_subdev, req_buf + 4u);
+	put_unaligned_le32(cmd, req_buf + 8u);
+	put_unaligned_le32(0u, req_buf + 12u); /* status */
+	put_unaligned_le32((u32)params_len, req_buf + 16u);
+	put_unaligned_le32(0u, req_buf + 20u); /* flags */
+	if (params && params_len > 0u)
+		memcpy(req_buf + ctrl_hdr, params, params_len);
+
+	rc = vgpu_rs_host_raw_rpc_flags(d, 76u /* RPC_FN_GSP_RM_CONTROL */,
+					req_buf, req_len,
+					(!out_reply_params || out_reply_cap == 0u)
+						? VGPU_RPC_FLAG_HEADER_ONLY_DRAIN
+						: 0u,
+					&rpc_res, rsp_buf, rsp_cap, &rlen);
+	if (rc == VGPU_OK) {
+		if (rlen >= 16u)
+			status = get_unaligned_le32(rsp_buf + 12u);
+		if (rpc_res != 0u)
+			status = rpc_res;
+		if (out_reply_params && out_reply_cap > 0u && rlen > ctrl_hdr) {
+			size_t avail = min_t(size_t, rlen - ctrl_hdr, out_reply_cap);
+			memcpy(out_reply_params, rsp_buf + ctrl_hdr, avail);
+		}
+	}
+	if (out_status)
+		*out_status = status;
+	kvfree(rsp_buf);
+	kvfree(req_buf);
+	return rc;
+}
+
+static u32 vgpu_rs_pstate_mask_to_num(u32 mask)
+{
+	/* NV2080_CTRL_PERF_PSTATES_P0=BIT(0), P8=BIT(8), etc. */
+	if (!mask)
+		return 99u;
+	return (u32)__ffs(mask);
+}
+
+static u32 vgpu_rs_query_pstate_best_effort(struct vgpu_rs_dev *d, u32 hc, u32 hsub,
+					    int *out_rc)
+{
+	__le32 p = 0;
+	u32 st = 0;
+	int rc;
+
+	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_GET_CURRENT_PSTATE,
+				   &p, sizeof(p), &st, &p, sizeof(p));
+	if (out_rc)
+		*out_rc = rc;
+	if (rc == VGPU_OK && st == 0u)
+		return vgpu_rs_pstate_mask_to_num(le32_to_cpu(p));
+	return 99u;
+}
+
+static bool vgpu_rs_rpc_transport_fatal(int rc)
+{
+	return rc != VGPU_OK && rc != -ENOMEM && rc != -EINVAL;
+}
+
+static int vgpu_rs_discrete_gpc_floor_apply(struct vgpu_rs_dev *d)
+{
+	int floor_cfg = READ_ONCE(gpc_clk_floor);
+	u32 hc, hsub, pstate_before, pstate_after, st = 0;
+	u32 dom = 0x1u, adj = 100u;
+	__le32 *pub, *lim;
+	__le32 boost[2];
+	int rc = VGPU_OK;
+
+	if (!d || d->chip.memory_model == VGPU_MEM_MODEL_UNIFIED_0FB || floor_cfg == 0)
+		return 0;
+	if (!d->host_client || !d->host_subdevice)
+		return 0;
+
+	hc = d->host_client;
+	hsub = d->host_subdevice;
+	pstate_before = vgpu_rs_query_pstate_best_effort(d, hc, hsub, &rc);
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during P-state query (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
+
+	/* 1. Discover graphics clock domain & 1x/2x scaling factor (0x20809064). */
+	pub = kvzalloc(VGPU_CLK_PUBLIC_DOMAIN_V2_SIZE, GFP_KERNEL);
+	if (pub) {
+		pub[1] = cpu_to_le32(1u);
+		pub[2] = cpu_to_le32(1u); /* PUBLIC_DOMAIN_GRAPHICS */
+		rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_CLK_GET_PUBLIC_DOMAIN_V2,
+					   pub, VGPU_CLK_PUBLIC_DOMAIN_V2_SIZE,
+					   &st, pub, VGPU_CLK_PUBLIC_DOMAIN_V2_SIZE);
+		if (rc == VGPU_OK && st == 0u) {
+			u32 qdom = le32_to_cpu(pub[3]);
+			u32 qadj = le32_to_cpu(pub[5]);
+			if (qdom)
+				dom = qdom;
+			if (qadj)
+				adj = qadj;
+		}
+		kvfree(pub);
+		if (vgpu_rs_rpc_transport_fatal(rc)) {
+			pr_err("vgpu_rs: GSP transport failed during CLK_GET_PUBLIC_DOMAIN_V2 (rc=%d) — aborting boot\n", rc);
+			return -EIO;
+		}
+	}
+
+	/* 2. Hold PERF_BOOST_SET_2X (BOOST_TO_MAX) so GPU leaves P8 boot idle. */
+	boost[0] = cpu_to_le32(0x2u);        /* BOOST_TO_MAX */
+	boost[1] = cpu_to_le32(0xffffffffu); /* infinite duration */
+	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_BOOST_SET_2X,
+				   boost, sizeof(boost), &st, NULL, 0u);
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
+	if (st != 0u &&
+	    d->static_info.h_internal_client && d->static_info.h_internal_subdevice) {
+		u32 ihc = d->static_info.h_internal_client;
+		u32 ihsub = d->static_info.h_internal_subdevice;
+		rc = vgpu_rs_host_ctrl_rpc(d, ihc, ihsub, VGPU_CTRL_PERF_BOOST_SET_2X,
+					   boost, sizeof(boost), &st, NULL, 0u);
+		if (vgpu_rs_rpc_transport_fatal(rc)) {
+			pr_err("vgpu_rs: GSP transport failed during internal PERF_BOOST_SET_2X (rc=%d) — aborting boot\n", rc);
+			return -EIO;
+		}
+		if (rc == VGPU_OK && st == 0u) {
+			hc = ihc;
+			hsub = ihsub;
+		}
+	}
+	if (rc == VGPU_OK && st == 0u) {
+		d->gpc_boost_applied = true;
+		d->gpc_boost_client = hc;
+		d->gpc_boost_subdev = hsub;
+	}
+
+	/* 3. Apply PERF_LIMITS_SET_STATUS_V2 (LOCKED_CLOCKS_MIN, 80904 B via continuation). */
+	lim = kvzalloc(VGPU_PERF_LIMITS_V2_PARAMS_SIZE, GFP_KERNEL);
+	if (!lim) {
+		rc = -ENOMEM;
+		goto rollback_boost;
+	}
+	lim[0] = cpu_to_le32(1u);
+	lim[2] = cpu_to_le32(VGPU_PERF_LIMIT_LOCKED_CLOCKS_MIN);
+	if (floor_cfg < 0) {
+		lim[3] = cpu_to_le32(VGPU_PERF_LIMIT_INPUT_PSTATE);
+		lim[5] = cpu_to_le32(VGPU_PERF_PSTATE_P0);
+		lim[6] = cpu_to_le32(VGPU_PERF_PSTATE_POINT_MAX);
+	} else {
+		u32 mhz = clamp_t(u32, (u32)floor_cfg, 100u, 5000u);
+		u64 raw_khz = ((u64)mhz * 100000ULL) / (u64)(adj ? adj : 100u);
+		lim[3] = cpu_to_le32(VGPU_PERF_LIMIT_INPUT_FREQ);
+		lim[5] = cpu_to_le32((u32)min_t(u64, raw_khz, U32_MAX));
+		lim[6] = cpu_to_le32(dom);
+	}
+	rc = vgpu_rs_host_ctrl_rpc(d, hc, hsub, VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
+				   lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE, &st, NULL, 0u);
+	if (!vgpu_rs_rpc_transport_fatal(rc) && st != 0u &&
+	    hc == d->host_client &&
+	    d->static_info.h_internal_client && d->static_info.h_internal_subdevice) {
+		u32 ihc = d->static_info.h_internal_client;
+		u32 ihsub = d->static_info.h_internal_subdevice;
+		rc = vgpu_rs_host_ctrl_rpc(d, ihc, ihsub, VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
+					   lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE, &st, NULL, 0u);
+		if (rc == VGPU_OK && st == 0u) {
+			hc = ihc;
+			hsub = ihsub;
+		}
+	}
+	kvfree(lim);
+
+	if (vgpu_rs_rpc_transport_fatal(rc)) {
+		pr_err("vgpu_rs: GSP transport failed during PERF_LIMITS_SET_STATUS_V2 (rc=%d) — aborting boot\n", rc);
+		return -EIO;
+	}
+	if (rc == VGPU_OK && st == 0u) {
+		int prc = VGPU_OK;
+
+		d->gpc_floor_applied = true;
+		d->gpc_floor_client = hc;
+		d->gpc_floor_subdev = hsub;
+		pstate_after = vgpu_rs_query_pstate_best_effort(d, hc, hsub, &prc);
+		if (vgpu_rs_rpc_transport_fatal(prc)) {
+			pr_err("vgpu_rs: GSP transport failed during post-floor P-state query (rc=%d) — aborting boot\n", prc);
+			return -EIO;
+		}
+		if (floor_cfg < 0)
+			pr_info("vgpu_rs: discrete GPC clock floor active (mode=auto-P0-max dom=0x%x adj=%u%% pstate=P%u->P%u)\n",
+				dom, adj, pstate_before, pstate_after);
+		else
+			pr_info("vgpu_rs: discrete GPC clock floor active (mode=%dMHz dom=0x%x adj=%u%% pstate=P%u->P%u)\n",
+				clamp_t(int, floor_cfg, 100, 5000), dom, adj,
+				pstate_before, pstate_after);
+		return 0;
+	}
+
+rollback_boost:
+	/* Do not leave an infinite-duration boost active if the floor itself failed. */
+	if (d->gpc_boost_applied) {
+		__le32 clear_boost[2] = { 0, 0 };
+		u32 cst = 0;
+		int crc = vgpu_rs_host_ctrl_rpc(d, d->gpc_boost_client, d->gpc_boost_subdev,
+						VGPU_CTRL_PERF_BOOST_SET_2X,
+						clear_boost, sizeof(clear_boost),
+						&cst, NULL, 0u);
+		if (crc == VGPU_OK && cst == 0u) {
+			d->gpc_boost_applied = false;
+		} else {
+			pr_err("vgpu_rs: failed to roll back PERF_BOOST_SET_2X after floor failure (floor rc=%d status=0x%x; rollback rc=%d status=0x%x) — aborting boot\n",
+			       rc, st, crc, cst);
+			return -EIO;
+		}
+	}
+	pr_warn("vgpu_rs: discrete GPC clock floor unavailable (rc=%d status=0x%x)\n",
+		rc, st);
+	return 0;
+}
+
+static void vgpu_rs_discrete_gpc_floor_release(struct vgpu_rs_dev *d)
+{
+	bool floor_ok = true, boost_ok = true;
+	u32 st = 0;
+
+	if (!d || (!d->gpc_floor_applied && !d->gpc_boost_applied))
+		return;
+	if (!d->rpc_tx_buf || !d->rpc_rx_buf) {
+		pr_warn("vgpu_rs: skipping discrete GPC clock floor release (RPC buffers unavailable)\n");
+		return;
+	}
+
+	if (d->gpc_floor_applied) {
+		u32 fhc = d->gpc_floor_client ? d->gpc_floor_client : d->host_client;
+		u32 fhsub = d->gpc_floor_subdev ? d->gpc_floor_subdev : d->host_subdevice;
+		__le32 *lim = (fhc && fhsub)
+			? kvzalloc(VGPU_PERF_LIMITS_V2_PARAMS_SIZE, GFP_KERNEL)
+			: NULL;
+		if (lim) {
+			int rc;
+			lim[0] = cpu_to_le32(1u);
+			lim[2] = cpu_to_le32(VGPU_PERF_LIMIT_LOCKED_CLOCKS_MIN);
+			lim[3] = cpu_to_le32(VGPU_PERF_LIMIT_INPUT_DISABLED);
+			rc = vgpu_rs_host_ctrl_rpc(d, fhc, fhsub,
+						   VGPU_CTRL_PERF_LIMITS_SET_STATUS_V2,
+						   lim, VGPU_PERF_LIMITS_V2_PARAMS_SIZE,
+						   &st, NULL, 0u);
+			kvfree(lim);
+			if (rc == VGPU_OK && st == 0u)
+				d->gpc_floor_applied = false;
+			else
+				floor_ok = false;
+		} else {
+			floor_ok = false;
+		}
+	}
+	if (d->gpc_boost_applied) {
+		u32 bhc = d->gpc_boost_client ? d->gpc_boost_client : d->host_client;
+		u32 bhsub = d->gpc_boost_subdev ? d->gpc_boost_subdev : d->host_subdevice;
+		if (bhc && bhsub) {
+			__le32 boost[2] = { 0, 0 }; /* CLEAR */
+			int rc = vgpu_rs_host_ctrl_rpc(d, bhc, bhsub, VGPU_CTRL_PERF_BOOST_SET_2X,
+						       boost, sizeof(boost), &st, NULL, 0u);
+			if (rc == VGPU_OK && st == 0u)
+				d->gpc_boost_applied = false;
+			else
+				boost_ok = false;
+		} else {
+			boost_ok = false;
+		}
+	}
+	if (floor_ok && boost_ok)
+		pr_info("vgpu_rs: discrete GPC clock floor released cleanly before unload\n");
+	else
+		pr_warn("vgpu_rs: discrete GPC clock floor release incomplete (floor_ok=%d boost_ok=%d)\n",
+			floor_ok ? 1 : 0, boost_ok ? 1 : 0);
+}
+
 static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 {
 	struct vgpu_mmio_ops mmio;
@@ -1518,6 +1889,7 @@ static int run_teardown_if_needed(struct vgpu_rs_dev *d)
 		return 0;
 
 	vgpu_rs_ce_scrub_exit(d);
+	vgpu_rs_discrete_gpc_floor_release(d);
 
 	if (d->host_client && d->rpc_tx_buf && d->rpc_rx_buf) {
 		int32_t frc = vgpu_rm_free_object(&d->boot, &mmio, &clk, &qops,
@@ -1819,6 +2191,9 @@ static int run_m4_post_init(struct vgpu_rs_dev *d, u64 fb_bytes,
 
 	if (ce_scrub)
 		(void)vgpu_rs_ce_scrub_init(d);
+	rc = vgpu_rs_discrete_gpc_floor_apply(d);
+	if (rc)
+		return rc;
 
 	d->fbheap = kvzalloc(vgpu_fbheap_storage_size(), GFP_KERNEL);
 	d->hmap = kvzalloc(vgpu_handlemap_storage_size(), GFP_KERNEL);
@@ -3360,7 +3735,7 @@ static int probe_target_gpu(struct vgpu_rs_dev *d)
 	 * never leaves devres nodes on `d->pdev->dev.devres_head` after unload
 	 * (Linux 7.0 `really_probe()` rejects rebinding `vfio-pci`/`nvidia` with
 	 * `Resources present before probing` if `pdev->dev.devres_head` is non-empty). */
-	fw_dev = root_device_register("vgpu_rs_fw");
+	fw_dev = root_device_register(KBUILD_MODNAME "_fw");
 	if (IS_ERR(fw_dev)) {
 		rc = PTR_ERR(fw_dev);
 		fw_dev = NULL;
