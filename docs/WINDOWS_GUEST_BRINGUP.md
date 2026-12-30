@@ -79,12 +79,22 @@ All findings from the independent **Astra Pro T3** audit on `feat/windows-guest`
 [`scripts/windows-vgpu-fix.ps1`](../scripts/windows-vgpu-fix.ps1) applies every setting the
 Windows driver needs. Inside the VM:
 
-1. Copy the script in, right-click it and choose **Run with PowerShell**.
+1. Copy the script to the Downloads folder, open PowerShell and paste this. Click **Yes** when
+   Windows asks for administrator rights:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\windows-vgpu-fix.ps1"
+   ```
+
 2. Restart Windows.
 3. Install the NVIDIA driver (`572.83` is the verified version). Leave **Perform a clean
    installation** unticked, and do not restart yet.
-4. Run the script again. Some settings can only be made once the driver is installed.
+4. Run the same command again. Some settings can only be made once the driver is installed.
 5. Restart Windows.
+
+Windows blocks scripts by default, so starting the script another way can fail with `running
+scripts is disabled on this system` (`UnauthorizedAccess`). The command allows this one run and
+does not change the Windows script policy.
 
 After a driver update, repeat steps 4 and 5. `-Check` only shows the settings, and `-Undo` puts
 the old values back. The script refuses to run outside a QEMU VM.

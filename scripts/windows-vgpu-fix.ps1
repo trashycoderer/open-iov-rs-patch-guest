@@ -1,9 +1,12 @@
 # Setup for Windows guests: applies every registry setting the NVIDIA driver
 # (tested with 572.83) needs to start on an open-iov-rs vGPU.
 #
-# Run it INSIDE the Windows VM: right-click, "Run with PowerShell". Or:
+# Run it INSIDE the Windows VM. Copy it to Downloads, open PowerShell and paste:
 #
-#   powershell -ExecutionPolicy Bypass -File .\windows-vgpu-fix.ps1
+#   powershell -ExecutionPolicy Bypass -File "$env:USERPROFILE\Downloads\windows-vgpu-fix.ps1"
+#
+# Windows blocks scripts by default ("running scripts is disabled on this system",
+# UnauthorizedAccess). This allows this one run and leaves the policy unchanged.
 #
 # New VM: run it, restart, install the driver, run it again, restart. After a
 # driver update: run it again and restart.
