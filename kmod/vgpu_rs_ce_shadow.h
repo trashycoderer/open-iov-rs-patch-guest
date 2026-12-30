@@ -45,6 +45,7 @@ struct vgpu_ce_shadow_snap_gpe {
 	u64 pb_va;
 	u32 dw;
 	u32 rel_off_dw;
+	u32 gp_idx;	/* guest GPFIFO index */
 };
 
 struct vgpu_ce_shadow_chan {

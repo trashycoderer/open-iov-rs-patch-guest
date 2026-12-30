@@ -1,5 +1,5 @@
 # Setup for Windows guests: applies every registry setting the NVIDIA driver
-# (tested with 572.83) needs to start on an open-iov-rs vGPU.
+# (tested with 572.83 and 580.88) needs to start on an open-iov-rs vGPU.
 #
 # Run it INSIDE the Windows VM. Copy it to Downloads, open PowerShell and paste:
 #
@@ -9,7 +9,7 @@
 # UnauthorizedAccess). This allows this one run and leaves the policy unchanged.
 #
 # New VM: run it, restart, install the driver, run it again, restart. After a
-# driver update: run it again and restart.
+# driver update, or if code 43 stays after a crash: run it again and restart.
 #
 #   -Check   only show the current settings, change nothing
 #   -Undo    put back the values from before the first run
@@ -135,6 +135,19 @@ foreach ($s in $settings) {
     if (-not (Test-Path -LiteralPath $s.Path)) { New-Item -Path $s.Path | Out-Null }
     New-ItemProperty -LiteralPath $s.Path -Name $s.Name -Value $s.Value -PropertyType DWord -Force | Out-Null
     Write-Host "  changed  $label = $($s.Value) (was $was)" -ForegroundColor Green
+}
+
+# R580+ drivers count failed firmware starts here and then load the firmware at another
+# offset, which does not work in a vGPU: after one crash code 43 would stay forever.
+# It is the driver's own counter, so -Undo does not bring it back.
+foreach ($key in $driverKeys) {
+    $shift = Get-Value $key 'RmGspBootInitialShift'
+    if (-not $shift) { continue }
+    $wrong++
+    $label = "$(Split-Path $key -Leaf)\RmGspBootInitialShift"
+    if ($Check) { Write-Host "  WRONG    $label = $shift, left over from a failed start" -ForegroundColor Yellow; continue }
+    Remove-ItemProperty -LiteralPath $key -Name 'RmGspBootInitialShift'
+    Write-Host "  removed  $label (was $shift, left over from a failed start)" -ForegroundColor Green
 }
 
 Write-Host ''

@@ -87,7 +87,7 @@ Windows driver needs. Inside the VM:
    ```
 
 2. Restart Windows.
-3. Install the NVIDIA driver (`572.83` is the verified version). Leave **Perform a clean
+3. Install the NVIDIA driver (`572.83` and `580.88` are the verified versions). Leave **Perform a clean
    installation** unticked, and do not restart yet.
 4. Run the same command again. Some settings can only be made once the driver is installed.
 5. Restart Windows.
@@ -113,7 +113,13 @@ display output the vGPU does not have. `RmForceGridDisplayless=1` makes it start
 without outputs. Turning the setting off and on again brought the error back and removed it.
 With it on, a CUDA kernel (64M values) and 100 Direct3D 11 frames gave no errors, also after a
 restart. Windows logged one `0x141` GPU timeout after that restart, before the longer
-timeouts were set; whether they prevent it is not tested yet.
+timeouts were set. The longer timeouts do not prevent it: `580.88` hit the same `0x141` once,
+also shortly after a restart. Windows recovered both times; the cause is not known yet.
+
+**Code 43 that stays after a crash (`580.88`):** R580 and newer drivers count failed firmware
+starts in `RmGspBootInitialShift` in the Display Class key and then load the firmware at another
+offset. That does not work in a vGPU, so the driver fails at every start with `0xC000009A`.
+Running the script again removes the value; then restart.
 
 **Why the host cannot do all of this:** the driver reads these values from the guest's own
 registry. Reading `nvlddmkm.sys` `572.83` shows that in its normal Windows (WDDM) mode GSP

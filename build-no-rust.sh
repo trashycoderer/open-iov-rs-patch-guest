@@ -15,6 +15,12 @@ for t in make gcc ld objcopy nm; do
 done
 [ -e "$KDIR/Makefile" ] || die "no kernel headers in $KDIR: apt install proxmox-headers-$(uname -r)"
 (cd ../prebuilt && sha256sum -c --quiet SHA256SUMS) || die "prebuilt library is damaged"
+# The library must come from the Rust sources in this checkout, or fixes would be missing.
+sources="$(cd .. && find core hw ffi staticlib Cargo.toml Cargo.lock -type f \
+	\( -path '*/src/*.rs' -o -name Cargo.toml -o -name Cargo.lock \) -print0 |
+	LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)"
+[ "$sources" = "$(cat ../prebuilt/SOURCES.sha256)" ] ||
+	die "the prebuilt library does not match the Rust sources: update your checkout, or build with scripts/vgpu-rs-ctl.sh build"
 
 # Same link step as the rust-obj target in kmod/Makefile.
 syms="$(awk '/^SYMS[[:space:]]*:=/,/^$/' Makefile | sed 's/^SYMS[[:space:]]*:=//; s/\\//g')"

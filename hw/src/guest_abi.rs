@@ -153,6 +153,9 @@ pub enum RequestAction {
 
 /// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION`; its first parameter is the event number.
 const CTRL_EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+/// Unpublished command without parameters that Windows 580.88 sends while starting.
+/// 570.144 firmware does not have it.
+const CTRL_WIN_START_NOTICE: u32 = 0x2081_010d;
 /// Event numbers are far below this. Larger values are malformed, so the firmware
 /// gets to refuse them.
 const EVENT_LIMIT: u32 = 0x100;
@@ -470,6 +473,14 @@ fn control_request(m: &AbiMap, req: &[u8], out: &mut [u8]) -> RequestAction {
         // Newer guests register events that the host firmware does not know and so never
         // sends. It would answer INVALID_ARGUMENT, and Windows 580.88 then fails to start
         // (code 43) because of GPU_RC_RESET (197).
+        return RequestAction::Reply {
+            rpc_result: 0,
+            status: 0,
+        };
+    }
+    if cmd == CTRL_WIN_START_NOTICE && size == 0 && m.host_ctrl_hdr == CTRL_HDR_COMMON {
+        // There is nothing to pass on or to return. The firmware would answer
+        // NOT_SUPPORTED, which the driver turns into a failed start (code 43).
         return RequestAction::Reply {
             rpc_result: 0,
             status: 0,
@@ -803,6 +814,29 @@ mod tests {
         let r590 = abi(SPARK, "590.48.01");
         assert_eq!(act(r590, 197), RequestAction::Forward(40 + 20));
         assert_eq!(act(r590, 198), local);
+    }
+
+    #[test]
+    fn windows_start_notice_is_answered_locally() {
+        let act = |id: u32, params: &[u8]| {
+            let hdr = guest_ctrl_hdr(id).unwrap();
+            let mut out = vec![0u8; 4096];
+            let req = ctrl(hdr, CTRL_WIN_START_NOTICE, params);
+            translate_request(id, CTRL, &req, &mut out)
+        };
+        let win = abi(GA, "580.88");
+        let local = RequestAction::Reply {
+            rpc_result: 0,
+            status: 0,
+        };
+        assert_eq!(act(win, &[]), local);
+        // Not the form we know: the firmware decides.
+        assert_eq!(act(win, &[0; 4]), RequestAction::Forward(24 + 4));
+        // R580 host firmware gets to answer it itself.
+        assert_eq!(
+            act(abi(SPARK, "590.48.01"), &[]),
+            RequestAction::Forward(40)
+        );
     }
 
     #[test]

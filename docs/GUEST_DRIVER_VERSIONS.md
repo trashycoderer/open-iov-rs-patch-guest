@@ -8,7 +8,7 @@ guest installs its own driver from one of the supported branches.
 | :--- | :--- |
 | Same as host firmware (`570.144`, Windows `572.83`; `580.178.04` on GB10) | Native path, unchanged |
 | Linux `570.86.15` – `590.48.01` (branches 570, 575, 580, 590) | Translated. Unit-tested against tables for 61 published releases. On an RTX 3070, `580.173.02` runs `nvidia-smi` with working temperature and power readings. `580.196.11` passes `scripts/guest-gpu-test.sh` for CUDA, OpenGL, Vulkan, NVENC and NVDEC. CUDA managed memory does **not** work: the host delivers no GPU page faults to guests, and prefetching it can stop CUDA until the guest reboots |
-| Windows 571–594 | Uses the closest Linux release's ABI. Only `572.83` is known to work. `580.88` failed with code 43 because of an event the host firmware does not know; that is fixed in the translation but **not yet confirmed on hardware** |
+| Windows 571–594 | Uses the closest Linux release's ABI. `572.83` and `580.88` work: on an RTX 3070 with Windows 11 25H2, `580.88` starts after a normal boot and passes a CUDA kernel (64M values) and 100 Direct3D 11 frames. In one of six test runs, shortly after a restart, Direct3D hung until Windows reset the engine (`0x141`). Other versions are untested |
 | `595` – `619` | Refused: NVIDIA changed the RPC queue format |
 | `620` and newer (such as Windows `621.47`) | Not translated by the tables. Runs on the native path, where upstream resizes three known commands. Upstream suggests `621.47` Linux guests, but records **no hardware run**; refused on GB10 |
 | Older than `570` | Refused |
@@ -79,6 +79,12 @@ guest driver ──► guest_abi (guest → host) ──► RPC mediator ──�
 - Newer guests register GPU events that older firmware does not have, such as
   `GPU_RC_RESET` (197, new in R575). The module accepts those itself. The firmware never
   sends them, but refusing one makes the Windows driver give up during startup.
+- Windows 580.88 sends `0x2081010d`, an unpublished command without parameters. Older
+  firmware does not have it and the driver treats a refusal as a failed start, so the
+  module answers it with success.
+- Windows 580.88 also writes page-table entries and copies through them within one GPFIFO
+  batch. The module submits such a batch in two parts, so that the mirrored page tables
+  are up to date before the second one runs.
 - R575+ guests may write framebuffer memory through one map made of 2 MiB pages. A page
   that contains a channel instance block is split, so that only the 4 KiB block is
   read-only and the guest can still write next to it.

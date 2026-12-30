@@ -342,6 +342,11 @@ pub struct CeBatchState {
     pub batch_dirty_bar: bool,
     pub batch_dirty_full: bool,
 
+    /// An earlier pushbuffer of this batch writes page tables that are not applied yet.
+    pub pb_after_unapplied_pt: bool,
+    /// The last scanned pushbuffer uses virtual addresses that may depend on them.
+    pub needs_split: bool,
+
     pub dirty_cnt: usize,
     pub dirty_pages: [u64; CE_BATCH_MAX_DIRTY_PAGES],
     pub miss_va_cnt: usize,
@@ -390,6 +395,8 @@ impl CeBatchState {
             unsat_want: 0,
             batch_pre_copied: false,
             batch_unapplied_pt: false,
+            pb_after_unapplied_pt: false,
+            needs_split: false,
             batch_touched_pt: false,
             batch_did_phys: false,
             batch_dirty_bar: false,
@@ -707,6 +714,26 @@ fn handle_run_virt_launch<O: CeScanOps>(
         }
     }
     true
+}
+
+/// Sets `needs_split` when a launch relies on a mapping that an earlier pushbuffer of the
+/// same batch may have just written. The hardware walks the mirrored page tables, which
+/// only follow once that write has completed.
+fn note_virt_use_after_pt_write<O: CeScanOps>(
+    st: &mut CeBatchState,
+    ops: &mut O,
+    val: u32,
+    src_va: u64,
+) {
+    if !st.pb_after_unapplied_pt || st.needs_split || (val & 3u32) == 0 {
+        return;
+    }
+    let dst_is_virt = (val & (1u32 << 13)) == 0;
+    // A source that already resolves was mapped before this batch. Page-table uploads
+    // read from such a buffer, and splitting at each of them would only cost time.
+    let src_is_new = (val & ((1u32 << 12) | (1u32 << 10))) == 0
+        && !matches!(ops.walk_chan_va(src_va), CeWalkResult::Found(..));
+    st.needs_split = dst_is_virt || src_is_new;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1342,6 +1369,7 @@ fn ce_handle_one_method<O: CeScanOps>(
             // pre-copy staging passes the guest IOVA to `vfio_dma_rw` (Astra PR #4 R4 #1).
             let orig_src_gpa =
                 ((u64::from(st.regs.in_hi & 0x1_ffffu32)) << 32) | u64::from(st.regs.in_lo);
+            note_virt_use_after_pt_write(st, ops, val, orig_src_gpa);
 
             // Physical SRC validation & relocation (skipped for GB202 fast memory scrub,
             // which zero-fills OFFSET_OUT without reading OFFSET_IN). Supports both PITCH
@@ -1551,6 +1579,9 @@ pub fn ce_scan_pb_v1<O: CeScanOps>(
     ops: &mut O,
     pb: &mut [u32],
 ) -> CePbScanResult {
+    st.pb_after_unapplied_pt =
+        st.is_shadowed && st.batch_unapplied_pt && !st.batch_unsat_acq;
+    st.needs_split = false;
     let dw = pb.len();
     let skip = usize::try_from(st.regs.carry_non_ce_skip).unwrap_or(usize::MAX);
     if skip >= dw {
@@ -1835,6 +1866,56 @@ mod tests {
         let r = ce_scan_pb_v1(&mut st, &mut ops, &mut pb);
         assert!(!r.ok);
         assert_eq!(st.fail_reason, CeFailReason::PhysDstBlocked);
+    }
+
+    #[test]
+    fn virtual_use_after_page_table_write_asks_for_a_split() {
+        let sl = VramSlice {
+            base: 0x1_0000_0000,
+            size: 0x1000_0000,
+        };
+        let launch = (1 << 8) | (1 << 7) | 2;
+        let copy = |dst: u32, val: u32| {
+            [
+                inc_hdr(4, 0x0400, 4),
+                0,
+                0x1000,
+                0,
+                dst,
+                inc_hdr(4, 0x0300, 1),
+                val,
+            ]
+        };
+        let pt_write = || copy(0x0001_0000, launch | (1 << 13) | (1 << 12));
+        let virt_copy = || copy(0x6022_8000, launch);
+        let batch = |shadowed: bool| {
+            let mut st =
+                CeBatchState::new(default_regs(), true, false, sl, [0; CE_MAX_CHAN_INSTS], 0);
+            st.is_shadowed = shadowed;
+            st
+        };
+        // MockOps source words are not valid entries, so the write is not pre-copied.
+        let mut ops = MockOps::default();
+        let mut st = batch(true);
+        // On its own, a virtual copy never needs a split.
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut virt_copy()).ok);
+        assert!(!st.needs_split);
+
+        let mut st = batch(true);
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut pt_write()).ok);
+        assert!(st.batch_unapplied_pt && !st.needs_split);
+        // Windows 580.88: writes the entries, then copies through them.
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut virt_copy()).ok);
+        assert!(st.needs_split);
+        // Another physical write does not depend on them, and the flag is per pushbuffer.
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut pt_write()).ok);
+        assert!(!st.needs_split);
+
+        // Only the shadowed path can submit in parts.
+        let mut st = batch(false);
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut pt_write()).ok);
+        assert!(ce_scan_pb_v1(&mut st, &mut ops, &mut virt_copy()).ok);
+        assert!(!st.needs_split);
     }
 
     #[test]

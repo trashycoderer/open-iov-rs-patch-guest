@@ -2049,6 +2049,9 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 	u32 retry;
 	u32 ring_pressure_waits = 0;
 	u32 rescan_rounds = 0;
+	/* Submit only up to this guest GPFIFO index first (see below). */
+	bool split = false;
+	u32 split_put = 0;
 
 	for (retry = 0; retry < 4000u && !fatal_signal_pending(current); retry++) {
 		struct vgpu_guest_chan *ch = NULL;
@@ -2066,6 +2069,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 		bool wait_trusted = false;
 		bool wait_unapplied_pt = false;
 		bool need_restore = false;
+		bool want_split = false;
 		bool ok_all = true;
 		struct vgpu_ce_chan_regs init_regs;
 		struct vgpu_ce_shadow_reservation res;
@@ -2180,6 +2184,15 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 			mutex_unlock(&m->chan_lock);
 			return;
 		}
+		if (split) {
+			u32 part = (split_put + entries - ch->last_gp_put) % entries;
+
+			if (split_put < entries && part != 0u &&
+			    part < (guest_gp_put + entries - ch->last_gp_put) % entries)
+				guest_gp_put = split_put;
+			else
+				split = false;
+		}
 
 		ce_t0 = ktime_get_ns();
 		need_restore = ch->shadow_sem_restore_pending;
@@ -2248,6 +2261,7 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 					sc->snap_gpes[snap_cnt].pb_va = pb_va;
 					sc->snap_gpes[snap_cnt].dw = dw;
 					sc->snap_gpes[snap_cnt].rel_off_dw = 0;
+					sc->snap_gpes[snap_cnt].gp_idx = (cur + gi) % entries;
 					total_dw += dw;
 					nonempty_cnt++;
 					snap_cnt++;
@@ -2377,12 +2391,28 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				ok_all = false;
 				break;
 			}
+			if ((dirty_u32 & 2u) && !split) {
+				/* This pushbuffer uses mappings that an earlier one writes (Windows
+				 * 580.88 paging). The mirrored page tables only follow once that
+				 * write has completed, so submit and reconcile the first part alone. */
+				split_put = g->gp_idx;
+				want_split = true;
+				break;
+			}
 			if (vgpu_ce_shadow_pb_copy_in(sc, pb_cursor, m->ce_orig_scratch, g->dw) != 0) {
 				ok_all = false;
 				break;
 			}
 			g->rel_off_dw = pb_cursor - res.pb_start_dw;
 			pb_cursor += g->dw;
+		}
+
+		if (want_split) {
+			(void)vgpu_ce_shadow_abort_unpublished_v1(sc->ring);
+			mdev_free_staged_pres(&staged_pres);
+			mutex_unlock(&m->chan_lock);
+			split = true;
+			continue;
 		}
 
 		(void)vgpu_ce_batch_finish_v1(m->ce_batch_state, &sum,
@@ -2802,6 +2832,13 @@ void mdev_handle_shadow_ce_doorbell(struct vgpu_rs_mdev *m, u32 host_tok,
 				pr_warn_ratelimited("vgpu_rs[vm%u]: shadow CE seq=%llu completion timeout — retaining lease (ipdb=%08x:%08x gp=%u/%u pd=%llx/%llx/%llx/%llx/%llx)\n",
 						    m->vm_id, this_seq, ip1, ip0, hgg, hgp, d3, d2, d1, d0, pt0);
 			}
+		}
+
+		if (committed && split) {
+			/* The first part is done and reconciled: now the rest of the batch. */
+			split = false;
+			retry = U32_MAX; /* a new batch: the loop restarts at 0 */
+			continue;
 		}
 
 		/* Service any latched second doorbell that arrived while pending_submit_seq

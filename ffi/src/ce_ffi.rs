@@ -494,7 +494,8 @@ pub unsafe extern "C" fn vgpu_ce_batch_try_skip_dw_v1(storage: *mut c_void, dw: 
 }
 
 /// Scan and validate one pushbuffer `pb[0..dw]` in place.
-/// Returns `VGPU_OK` on pass (setting `*out_dirty` to `0` or `1`), or
+/// Returns `VGPU_OK` on pass (setting `*out_dirty` bit 0 when `pb` was changed and, on
+/// shadowed channels, bit 1 when the batch must be split before this pushbuffer), or
 /// `VGPU_ERR_DENIED` on policy/bounds rejection, or `VGPU_ERR_INVAL` on bad args.
 ///
 /// # Safety
@@ -570,7 +571,10 @@ pub unsafe extern "C" fn vgpu_ce_scan_pb_v1(
     let res = ce_scan_pb_v1(st, &mut rust_ops, pb_slice);
     // SAFETY: `out_dirty` validated non-null and aligned.
     unsafe {
-        ptr::write(out_dirty, u32::from(res.dirty));
+        ptr::write(
+            out_dirty,
+            u32::from(res.dirty) | (u32::from(st.needs_split) << 1),
+        );
     }
     if res.ok { VGPU_OK } else { VGPU_ERR_DENIED }
 }
