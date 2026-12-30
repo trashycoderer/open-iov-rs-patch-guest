@@ -151,6 +151,22 @@ pub enum RequestAction {
     },
 }
 
+/// `NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION`; its first parameter is the event number.
+const CTRL_EVENT_SET_NOTIFICATION: u32 = 0x2080_0301;
+/// Event numbers are far below this. Larger values are malformed, so the firmware
+/// gets to refuse them.
+const EVENT_LIMIT: u32 = 0x100;
+
+/// `NV2080_NOTIFIERS_MAXCOUNT` of the host firmware. The control header tells the
+/// two host branches apart.
+fn host_event_count(m: &AbiMap) -> u32 {
+    if m.host_ctrl_hdr == CTRL_HDR_COMMON {
+        197 // 570.144
+    } else {
+        198 // 580.178.04
+    }
+}
+
 const REJECT: RequestAction = RequestAction::Reply {
     rpc_result: 0,
     status: NV_ERR_NOT_SUPPORTED,
@@ -448,6 +464,17 @@ fn control_request(m: &AbiMap, req: &[u8], out: &mut [u8]) -> RequestAction {
     let Some(hdr) = out.get_mut(..m.host_ctrl_hdr) else {
         return MALFORMED;
     };
+    if cmd == CTRL_EVENT_SET_NOTIFICATION
+        && read_le_u32(params, 0).is_some_and(|ev| (host_event_count(m)..EVENT_LIMIT).contains(&ev))
+    {
+        // Newer guests register events that the host firmware does not know and so never
+        // sends. It would answer INVALID_ARGUMENT, and Windows 580.88 then fails to start
+        // (code 43) because of GPU_RC_RESET (197).
+        return RequestAction::Reply {
+            rpc_result: 0,
+            status: 0,
+        };
+    }
     // R575+ `rmctrlFlags` / `rmctrlAccessRight` / `reserved0` are reply-only.
     hdr.fill(0);
     put(hdr, 0, common);
@@ -745,6 +772,37 @@ mod tests {
         assert_eq!(forward(0, CTRL, &req), req);
         assert_eq!(reply(0, CTRL, &req, &req), req);
         assert_eq!(guest_ctrl_hdr(0), None);
+    }
+
+    #[test]
+    fn events_unknown_to_the_host_are_accepted_locally() {
+        let act = |id: u32, ev: u32| {
+            let mut p = [0u8; 20];
+            put_u32(&mut p, 0, ev);
+            put_u32(&mut p, 4, 2);
+            let hdr = guest_ctrl_hdr(id).unwrap();
+            let mut out = vec![0u8; 4096];
+            translate_request(
+                id,
+                CTRL,
+                &ctrl(hdr, CTRL_EVENT_SET_NOTIFICATION, &p),
+                &mut out,
+            )
+        };
+        let local = RequestAction::Reply {
+            rpc_result: 0,
+            status: 0,
+        };
+        // Windows 580.88 registers GPU_RC_RESET (197), new since 575.
+        let win = abi(GA, "580.88");
+        assert_eq!(act(win, 197), local);
+        for ev in [0, 157, 196, EVENT_LIMIT, u32::MAX] {
+            assert_eq!(act(win, ev), RequestAction::Forward(24 + 20), "{ev}");
+        }
+        // R580 host firmware knows 197 but not 198.
+        let r590 = abi(SPARK, "590.48.01");
+        assert_eq!(act(r590, 197), RequestAction::Forward(40 + 20));
+        assert_eq!(act(r590, 198), local);
     }
 
     #[test]

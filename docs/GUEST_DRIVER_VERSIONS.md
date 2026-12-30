@@ -8,7 +8,7 @@ guest installs its own driver from one of the supported branches.
 | :--- | :--- |
 | Same as host firmware (`570.144`, Windows `572.83`; `580.178.04` on GB10) | Native path, unchanged |
 | Linux `570.86.15` – `590.48.01` (branches 570, 575, 580, 590) | Translated. Unit-tested against tables for 61 published releases. On an RTX 3070, `580.173.02` runs `nvidia-smi` with working temperature and power readings. `580.196.11` passes `scripts/guest-gpu-test.sh` for CUDA, OpenGL, Vulkan, NVENC and NVDEC. CUDA managed memory does **not** work: the host delivers no GPU page faults to guests, and prefetching it can stop CUDA until the guest reboots |
-| Windows 571–594 | Uses the closest Linux release's ABI. **Untested**, except `572.83` |
+| Windows 571–594 | Uses the closest Linux release's ABI. Only `572.83` is known to work. `580.88` failed with code 43 because of an event the host firmware does not know; that is fixed in the translation but **not yet confirmed on hardware** |
 | `595` – `619` | Refused: NVIDIA changed the RPC queue format |
 | `620` and newer (such as Windows `621.47`) | Not translated by the tables. Runs on the native path, where upstream resizes three known commands. Upstream suggests `621.47` Linux guests, but records **no hardware run**; refused on GB10 |
 | Older than `570` | Refused |
@@ -76,6 +76,9 @@ guest driver ──► guest_abi (guest → host) ──► RPC mediator ──�
   `NV_ERR_NOT_SUPPORTED` in the module and never forwarded. The thermal query is an
   exception: R570 has it but does not publish it, so the firmware gets to answer. Two
   power tables are the other one, see [Known limits](#known-limits).
+- Newer guests register GPU events that older firmware does not have, such as
+  `GPU_RC_RESET` (197, new in R575). The module accepts those itself. The firmware never
+  sends them, but refusing one makes the Windows driver give up during startup.
 - R575+ guests may write framebuffer memory through one map made of 2 MiB pages. A page
   that contains a channel instance block is split, so that only the 4 KiB block is
   read-only and the guest can still write next to it.
